@@ -1,0 +1,125 @@
+{
+  "name": "Pride Month Spectrum Shimmer",
+  "description": "Vivid six-stripe Pride flag blended across your roofline with celebratory starlight twinkles.",
+  "masterBrightness": 95,
+  "layers": [
+    {
+      "id": "pride-red",
+      "name": "Pride Red",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#EF1A2D",
+        "zoneStart": 0,
+        "zoneEnd": 19,
+        "feather": 4,
+        "maxBrightness": 92
+      }
+    },
+    {
+      "id": "pride-orange",
+      "name": "Pride Orange",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#FF7A00",
+        "zoneStart": 16,
+        "zoneEnd": 36,
+        "feather": 4,
+        "maxBrightness": 92
+      }
+    },
+    {
+      "id": "pride-yellow",
+      "name": "Pride Yellow",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#FFD400",
+        "zoneStart": 33,
+        "zoneEnd": 52,
+        "feather": 4,
+        "maxBrightness": 90
+      }
+    },
+    {
+      "id": "pride-green",
+      "name": "Pride Green",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#00B140",
+        "zoneStart": 49,
+        "zoneEnd": 69,
+        "feather": 4,
+        "maxBrightness": 92
+      }
+    },
+    {
+      "id": "pride-blue",
+      "name": "Pride Blue",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#1565FF",
+        "zoneStart": 66,
+        "zoneEnd": 85,
+        "feather": 4,
+        "maxBrightness": 95
+      }
+    },
+    {
+      "id": "pride-violet",
+      "name": "Pride Violet",
+      "type": "zone_painter",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "lighten",
+      "params": {
+        "colorA": "#8B1EFF",
+        "zoneStart": 82,
+        "zoneEnd": 100,
+        "feather": 4,
+        "maxBrightness": 95
+      }
+    },
+    {
+      "id": "pride-twinkle",
+      "name": "Celebration Twinkles",
+      "type": "twinkle",
+      "enabled": true,
+      "solo": false,
+      "opacity": 82,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FFFFFF",
+        "colorB": "#FEF08A",
+        "density": 38,
+        "fadeRateMin": 26,
+        "fadeRateMax": 68,
+        "attackSoftnessMin": 20,
+        "attackSoftnessMax": 62,
+        "peakIntensityMin": 55,
+        "peakIntensityMax": 100,
+        "colorVariance": 35,
+        "minSpacing": 2
+      }
+    }
+  ]
+}

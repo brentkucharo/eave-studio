@@ -1,0 +1,1403 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Radio } from 'lucide-react';
+import { LanBridgePanel } from './components/LanBridgePanel';
+import { LayerInspector } from './components/LayerInspector';
+import { LayerStackPanel } from './components/LayerStackPanel';
+import { PresetsPanel } from './components/PresetsPanel';
+import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
+import { RooflinePreview } from './components/RooflinePreview';
+import { SchedulePanel } from './components/SchedulePanel';
+import {
+  createLayer,
+  EFFECT_DEFINITIONS,
+  LightingEngine,
+} from './engine/effectsEngine';
+import {
+  buildRazerEnablePacket,
+  buildRazerFramePacket,
+  bytesToHex,
+  GOVEE_UDP_PORT,
+  isValidPrivateLanIp,
+  resampleLedArray,
+  wrapRazerCommand,
+} from './engine/goveeProtocol';
+import { BUILTIN_PRESETS, HARDWARE_KITS } from './engine/presets';
+import { resolveRuleTimeForDate } from './engine/solarCalc';
+import type {
+  DeviceConfig,
+  DiscoveredDevice,
+  EffectLayer,
+  EffectParams,
+  EffectType,
+  PacketSnapshot,
+  PreviewMode,
+  RGB,
+  ScenePreset,
+  ScheduleConfig,
+  ScheduleRule,
+} from './types/lighting';
+
+type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'protocol';
+
+const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
+const STORAGE_CUSTOM_PRESETS_KEY = 'eave-studio:custom-presets:v1';
+const STORAGE_SCHEDULE_KEY = 'eave-studio:schedule-config:v1';
+
+const DEFAULT_SCHEDULE: ScheduleConfig = {
+  enabled: false,
+  location: {
+    label: 'Los Angeles, CA',
+    latitude: 34.0522,
+    longitude: -118.2437,
+  },
+  rules: [
+    {
+      id: 'rule-sunset-twinkle',
+      name: 'Evening Starlight',
+      enabled: true,
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      triggerType: 'before_sunset',
+      offsetMinutes: 15,
+      fixedTime: '18:00',
+      action: 'start_scene',
+      presetId: 'starlight-eave-twinkle',
+    },
+    {
+      id: 'rule-night-off',
+      name: 'Nighttime Shutoff',
+      enabled: true,
+      daysOfWeek: [0, 1, 2, 3, 4, 5, 6],
+      triggerType: 'fixed_time',
+      offsetMinutes: 0,
+      fixedTime: '23:00',
+      action: 'turn_off',
+      presetId: 'current',
+    },
+  ],
+};
+
+const DEFAULT_DEVICE: DeviceConfig = {
+  ip: '192.168.1.50',
+  port: GOVEE_UDP_PORT,
+  kitId: 'h805b-100',
+  ledCount: 72,
+  razerOutputCount: 72,
+  gradientMode: true,
+  fps: 20,
+  reverseOrder: false,
+};
+
+function cloneLayers(layers: EffectLayer[]): EffectLayer[] {
+  return layers.map((l) => ({
+    ...l,
+    params: { ...l.params },
+  }));
+}
+
+function loadSavedDevice(): DeviceConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_DEVICE_KEY);
+    if (!raw) return DEFAULT_DEVICE;
+    const parsed = JSON.parse(raw);
+    return {
+      ...DEFAULT_DEVICE,
+      ...parsed,
+      port: GOVEE_UDP_PORT,
+      ledCount: Math.max(12, Math.min(200, Number(parsed.ledCount) || 72)),
+      razerOutputCount: Math.max(1, Math.min(200, Number(parsed.razerOutputCount) || 72)),
+      fps: Math.max(5, Math.min(30, Number(parsed.fps) || 20)),
+    };
+  } catch {
+    return DEFAULT_DEVICE;
+  }
+}
+
+function loadCustomPresets(): ScenePreset[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_CUSTOM_PRESETS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadSavedSchedule(): ScheduleConfig {
+  try {
+    const raw = localStorage.getItem(STORAGE_SCHEDULE_KEY);
+    if (!raw) return DEFAULT_SCHEDULE;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      parsed.location &&
+      Number.isFinite(Number(parsed.location.latitude)) &&
+      Number.isFinite(Number(parsed.location.longitude)) &&
+      Array.isArray(parsed.rules)
+    ) {
+      return {
+        enabled: Boolean(parsed.enabled),
+        location: {
+          label: String(parsed.location.label || 'Custom Coordinates'),
+          latitude: Number(parsed.location.latitude),
+          longitude: Number(parsed.location.longitude),
+        },
+        rules: parsed.rules,
+      };
+    }
+    return DEFAULT_SCHEDULE;
+  } catch {
+    return DEFAULT_SCHEDULE;
+  }
+}
+
+export default function App() {
+  const defaultPreset = BUILTIN_PRESETS[0];
+
+  const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
+  const [previewMode, setPreviewMode] = useState<PreviewMode>('house');
+  const [isPlaying, setIsPlaying] = useState(true);
+  const [masterBrightness, setMasterBrightness] = useState<number>(defaultPreset.masterBrightness);
+
+  // Effect layers (default: Starlight Eave Twinkle — Warm Base + Random Twinkle on top)
+  const [layers, setLayers] = useState<EffectLayer[]>(() => cloneLayers(defaultPreset.layers));
+  const [selectedLayerId, setSelectedLayerId] = useState<string>(
+    defaultPreset.layers[defaultPreset.layers.length - 1].id
+  );
+  const [activePresetId, setActivePresetId] = useState<string | null>(defaultPreset.id);
+  const [customPresets, setCustomPresets] = useState<ScenePreset[]>(loadCustomPresets);
+  const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
+  const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
+  const [headlessStreaming, setHeadlessStreaming] = useState(false);
+  const [lastExecutedNote, setLastExecutedNote] = useState<string | null>(null);
+  const [serverHydrated, setServerHydrated] = useState(false);
+  const triggeredBrowserKeysRef = useRef<Set<string>>(new Set());
+
+  // Hardware & LAN output state
+  const [device, setDevice] = useState<DeviceConfig>(loadSavedDevice);
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [isScanning, setIsScanning] = useState(false);
+  const [isTestingIp, setIsTestingIp] = useState(false);
+  const [discoveredDevices, setDiscoveredDevices] = useState<DiscoveredDevice[]>([]);
+  const [lastError, setLastError] = useState<string | null>(null);
+  const [ipStatusResult, setIpStatusResult] = useState<{
+    reachable: boolean;
+    message: string;
+  } | null>(null);
+  const [framesSent, setFramesSent] = useState(0);
+  const [latestPacket, setLatestPacket] = useState<PacketSnapshot | null>(null);
+  const [packetLog, setPacketLog] = useState<PacketSnapshot[]>([]);
+
+  // Local LAN Bridge state (bridges Cloud Run browser -> local home Wi-Fi UDP 4003)
+  const BRIDGE_CANDIDATES = ['http://127.0.0.1:4004', 'http://localhost:4004'];
+  const [isCloudHosted, setIsCloudHosted] = useState(false);
+  const [isInIframe] = useState(() => {
+    try {
+      return window.self !== window.top;
+    } catch {
+      return true;
+    }
+  });
+  const [bridgeConnected, setBridgeConnected] = useState(false);
+  const [bridgeUrl, setBridgeUrl] = useState(BRIDGE_CANDIDATES[0]);
+  const [bridgeInterfaces, setBridgeInterfaces] = useState<string[]>([]);
+  const [bridgeError, setBridgeError] = useState<string | null>(null);
+  const [isCheckingBridge, setIsCheckingBridge] = useState(false);
+  const bridgeConnectedRef = useRef(false);
+  const bridgeUrlRef = useRef(BRIDGE_CANDIDATES[0]);
+
+  // Engine & live color buffer refs (60fps zero-re-render path)
+  const engineRef = useRef<LightingEngine>(new LightingEngine());
+  const colorsRef = useRef<RGB[]>(
+    Array.from({ length: DEFAULT_DEVICE.ledCount }, () => ({ r: 0, g: 0, b: 0 }))
+  );
+  const layersRef = useRef(layers);
+  const brightnessRef = useRef(masterBrightness);
+  const deviceRef = useRef(device);
+  const isPlayingRef = useRef(isPlaying);
+  const inFlightFrameRef = useRef(false);
+
+  useEffect(() => {
+    bridgeConnectedRef.current = bridgeConnected;
+  }, [bridgeConnected]);
+
+  useEffect(() => {
+    bridgeUrlRef.current = bridgeUrl;
+  }, [bridgeUrl]);
+
+  const checkLocalBridge = useCallback(
+    async (quiet = false): Promise<boolean> => {
+      if (!quiet) {
+        setIsCheckingBridge(true);
+        setBridgeError(null);
+      }
+
+      const timeoutMs = quiet ? 2000 : 12000;
+      let lastFailure = '';
+
+      for (const candidate of BRIDGE_CANDIDATES) {
+        try {
+          const controller = new AbortController();
+          const timeout = window.setTimeout(() => controller.abort(), timeoutMs);
+          const res = await fetch(`${candidate}/health`, {
+            method: 'GET',
+            signal: controller.signal,
+          });
+          window.clearTimeout(timeout);
+          if (!res.ok) {
+            lastFailure = `HTTP ${res.status} from ${candidate}`;
+            continue;
+          }
+          const data = await res.json();
+          if (data?.ok) {
+            setBridgeUrl(candidate);
+            bridgeUrlRef.current = candidate;
+            setBridgeConnected(true);
+            setBridgeInterfaces(Array.isArray(data.interfaces) ? data.interfaces : []);
+            setBridgeError(null);
+            setLastError(null);
+            return true;
+          }
+        } catch (err) {
+          lastFailure = err instanceof Error ? err.message : 'Request blocked';
+        }
+      }
+
+      setBridgeConnected(false);
+      setBridgeInterfaces([]);
+      if (!quiet) {
+        if (isInIframe) {
+          setBridgeError(
+            'Blocked by embedded preview iframe: Chrome/Edge block cross-origin iframes from connecting to 127.0.0.1:4004. Open Eave Studio in a full browser tab using the button below, then click Check Bridge.'
+          );
+        } else {
+          setBridgeError(
+            `Could not reach http://127.0.0.1:4004 or http://localhost:4004 (${lastFailure}). If Chrome asked for Local Network Access, click Allow in your browser address bar site settings, or confirm node govee-lan-bridge.mjs is running.`
+          );
+        }
+      }
+      if (!quiet) setIsCheckingBridge(false);
+      return false;
+    },
+    [isInIframe]
+  );
+
+  // Detect cloud hosting, hydrate persisted server state & global presets (Docker/local), and auto-check local bridge
+  useEffect(() => {
+    const initialLocalPresets = loadCustomPresets();
+
+    fetch('/api/govee/health')
+      .then((r) => r.json())
+      .then((data) => {
+        if (typeof data?.isCloudHosted === 'boolean') {
+          setIsCloudHosted(data.isCloudHosted);
+        }
+        if (typeof data?.headlessStreaming === 'boolean') {
+          setHeadlessStreaming(data.headlessStreaming);
+        }
+        if (!data?.isCloudHosted && typeof data?.isStreaming === 'boolean') {
+          setIsStreaming(data.isStreaming);
+          if (typeof data?.framesSent === 'number') {
+            setFramesSent(data.framesSent);
+          }
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/schedule/state')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok) {
+          const cloud = Boolean(data.isCloudHosted);
+          setIsCloudHosted(cloud);
+          setHeadlessStreaming(Boolean(data.headlessStreaming));
+          if (!cloud) {
+            setIsStreaming(Boolean(data.isStreaming));
+            if (typeof data.framesSent === 'number') {
+              setFramesSent(data.framesSent);
+            }
+          }
+
+          // Merge server custom presets with any browser-local custom presets so presets are globally available
+          const serverPresets: ScenePreset[] = Array.isArray(data.state?.customPresets)
+            ? data.state.customPresets
+            : [];
+          const byId = new Map<string, ScenePreset>();
+          for (const p of serverPresets) {
+            if (p && typeof p.id === 'string') byId.set(p.id, p);
+          }
+          for (const p of initialLocalPresets) {
+            if (p && typeof p.id === 'string' && !byId.has(p.id)) {
+              byId.set(p.id, p);
+            }
+          }
+          const mergedPresets = Array.from(byId.values());
+          setCustomPresets(mergedPresets);
+
+          if (data.persisted && data.state) {
+            if (data.state.schedule) {
+              setSchedule(data.state.schedule);
+            }
+            if (data.state.device) {
+              setDevice((prev) => ({ ...prev, ...data.state.device }));
+            }
+            if (Array.isArray(data.state.layers) && data.state.layers.length > 0) {
+              const hydratedLayers = cloneLayers(data.state.layers);
+              setLayers(hydratedLayers);
+              setSelectedLayerId(
+                hydratedLayers[hydratedLayers.length - 1]?.id || ''
+              );
+            }
+            if (typeof data.state.masterBrightness === 'number') {
+              setMasterBrightness(data.state.masterBrightness);
+            }
+            if (
+              typeof data.state.activePresetId === 'string' ||
+              data.state.activePresetId === null
+            ) {
+              setActivePresetId(data.state.activePresetId);
+            }
+            setServerSyncedAt(data.state.updatedAt || Date.now());
+          }
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        setServerHydrated(true);
+      });
+
+    checkLocalBridge(true);
+  }, [checkLocalBridge]);
+
+  // In Docker / Local server mode, poll server health every 1.5s to keep live streaming status & frame counter synced
+  useEffect(() => {
+    if (isCloudHosted || bridgeConnected) return;
+    const timer = window.setInterval(() => {
+      fetch('/api/govee/health')
+        .then((r) => r.json())
+        .then((data) => {
+          if (data?.ok && !data.isCloudHosted) {
+            setHeadlessStreaming(Boolean(data.headlessStreaming));
+            setIsStreaming(Boolean(data.isStreaming));
+            if (typeof data.framesSent === 'number') {
+              setFramesSent(data.framesSent);
+            }
+          }
+        })
+        .catch(() => {});
+    }, 1500);
+    return () => window.clearInterval(timer);
+  }, [isCloudHosted, bridgeConnected]);
+
+  // While on LAN Output tab and bridge not yet connected in cloud mode, poll softly so it auto-connects when started
+  useEffect(() => {
+    if (activeTab !== 'lan' || bridgeConnected) return;
+    const timer = window.setInterval(() => {
+      checkLocalBridge(true);
+    }, 3000);
+    return () => window.clearInterval(timer);
+  }, [activeTab, bridgeConnected, checkLocalBridge]);
+
+  const getApiEndpoint = useCallback((route: string) => {
+    return bridgeConnectedRef.current
+      ? `${bridgeUrlRef.current}/${route}`
+      : `/api/govee/${route}`;
+  }, []);
+
+  useEffect(() => {
+    layersRef.current = layers;
+  }, [layers]);
+
+  useEffect(() => {
+    brightnessRef.current = masterBrightness;
+  }, [masterBrightness]);
+
+  useEffect(() => {
+    deviceRef.current = device;
+    try {
+      localStorage.setItem(STORAGE_DEVICE_KEY, JSON.stringify(device));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [device]);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_CUSTOM_PRESETS_KEY, JSON.stringify(customPresets));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [customPresets]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_SCHEDULE_KEY, JSON.stringify(schedule));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [schedule]);
+
+  // Debounced sync of schedule, device, layers, and presets to server (updates live Docker stream & persists on disk)
+  useEffect(() => {
+    if (!serverHydrated) return;
+    const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 400;
+    const timer = window.setTimeout(() => {
+      fetch('/api/schedule/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          schedule,
+          device,
+          layers,
+          masterBrightness,
+          activePresetId,
+          customPresets,
+        }),
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (data?.ok) {
+            setServerSyncedAt(data.updatedAt || Date.now());
+            setHeadlessStreaming(Boolean(data.headlessStreaming));
+          }
+        })
+        .catch(() => {});
+    }, debounceMs);
+    return () => window.clearTimeout(timer);
+  }, [
+    serverHydrated,
+    schedule,
+    device,
+    layers,
+    masterBrightness,
+    activePresetId,
+    customPresets,
+    isStreaming,
+    isCloudHosted,
+    bridgeConnected,
+  ]);
+
+  // 60fps simulation engine loop
+  useEffect(() => {
+    let rafId = 0;
+    let lastTs = performance.now();
+
+    const tick = (now: number) => {
+      const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
+      lastTs = now;
+
+      if (isPlayingRef.current) {
+        colorsRef.current = engineRef.current.step(
+          dt,
+          deviceRef.current.ledCount,
+          layersRef.current,
+          brightnessRef.current
+        );
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, []);
+
+  // Build live packet preview periodically when Protocol tab is active
+  useEffect(() => {
+    if (activeTab !== 'protocol') return;
+
+    const refreshSnapshot = () => {
+      const dev = deviceRef.current;
+      const resampled = resampleLedArray(
+        colorsRef.current,
+        dev.razerOutputCount,
+        dev.reverseOrder
+      );
+      const bytes = buildRazerFramePacket(resampled, dev.gradientMode);
+      const { pt, json } = wrapRazerCommand(bytes);
+      const checksumHex = bytes[bytes.length - 1]
+        .toString(16)
+        .toUpperCase()
+        .padStart(2, '0');
+
+      setLatestPacket({
+        timestamp: Date.now(),
+        command: 'frame',
+        hexPreview: bytesToHex(bytes, 30),
+        base64Pt: pt,
+        jsonPayload: json,
+        byteLength: bytes.length,
+        ledCount: resampled.length,
+        checksumHex,
+      });
+    };
+
+    refreshSnapshot();
+    const timer = window.setInterval(refreshSnapshot, 220);
+    return () => window.clearInterval(timer);
+  }, [activeTab]);
+
+  const appendLog = useCallback((entry: PacketSnapshot) => {
+    setPacketLog((prev) => [entry, ...prev].slice(0, 40));
+  }, []);
+
+  const sendRazerMode = useCallback(
+    async (enabled: boolean) => {
+      const dev = deviceRef.current;
+      if (!isValidPrivateLanIp(dev.ip)) {
+        setLastError('Enter a valid private LAN IP address before sending commands.');
+        return;
+      }
+      setLastError(null);
+      const packet = buildRazerEnablePacket(enabled);
+      const { pt, json } = wrapRazerCommand(packet);
+
+      try {
+        const res = await fetch(getApiEndpoint('razer-mode'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ip: dev.ip, enabled }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to send Razer handshake');
+        }
+        appendLog({
+          timestamp: Date.now(),
+          command: enabled ? 'enable' : 'disable',
+          hexPreview: bytesToHex(packet),
+          base64Pt: pt,
+          jsonPayload: json,
+          byteLength: packet.length,
+          ledCount: 0,
+          checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
+        });
+      } catch (err) {
+        if (bridgeConnectedRef.current) setBridgeConnected(false);
+        setLastError(err instanceof Error ? err.message : 'LAN command failed');
+      }
+    },
+    [appendLog, getApiEndpoint]
+  );
+
+  const sendPower = useCallback(
+    async (on: boolean) => {
+      const dev = deviceRef.current;
+      if (!isValidPrivateLanIp(dev.ip)) {
+        setLastError('Enter a valid private LAN IP address first.');
+        return;
+      }
+      setLastError(null);
+      try {
+        const res = await fetch(getApiEndpoint('power'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ ip: dev.ip, on }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to toggle device power');
+        }
+        appendLog({
+          timestamp: Date.now(),
+          command: 'power',
+          hexPreview: on ? 'TURN ON (1)' : 'TURN OFF (0)',
+          base64Pt: on ? 'power:1' : 'power:0',
+          jsonPayload: JSON.stringify({ msg: { cmd: 'turn', data: { value: on ? 1 : 0 } } }),
+          byteLength: 0,
+          ledCount: 0,
+          checksumHex: '--',
+        });
+      } catch (err) {
+        if (bridgeConnectedRef.current) setBridgeConnected(false);
+        setLastError(err instanceof Error ? err.message : 'Power command failed');
+      }
+    },
+    [appendLog, getApiEndpoint]
+  );
+
+  const testDeviceStatus = useCallback(async () => {
+    const dev = deviceRef.current;
+    if (!isValidPrivateLanIp(dev.ip)) {
+      setIpStatusResult({
+        reachable: false,
+        message: 'Enter a valid private LAN IPv4 address first.',
+      });
+      return;
+    }
+    if (isCloudHosted && !bridgeConnectedRef.current) {
+      setIpStatusResult({
+        reachable: false,
+        message:
+          'This web app is hosted in the cloud and cannot reach your home Wi-Fi directly. Start the Local LAN Bridge below first.',
+      });
+      return;
+    }
+
+    setIsTestingIp(true);
+    setIpStatusResult(null);
+    setLastError(null);
+    try {
+      const res = await fetch(getApiEndpoint('dev-status'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: dev.ip }),
+      });
+      const data = await res.json();
+      if (data?.reachable) {
+        const st = data.status || {};
+        const pwr = st.onOff === 1 ? 'On' : st.onOff === 0 ? 'Off' : 'Unknown';
+        const br = typeof st.brightness === 'number' ? `${st.brightness}%` : '—';
+        setIpStatusResult({
+          reachable: true,
+          message: `Light replied on ${dev.ip} · Power: ${pwr} · Brightness: ${br}`,
+        });
+      } else {
+        setIpStatusResult({
+          reachable: false,
+          message:
+            data?.error ||
+            'No reply on UDP port 4002. Confirm the IP, power, and LAN Control toggle in Govee Home.',
+        });
+      }
+    } catch (err) {
+      if (bridgeConnectedRef.current) setBridgeConnected(false);
+      setIpStatusResult({
+        reachable: false,
+        message: err instanceof Error ? err.message : 'Status check failed',
+      });
+    } finally {
+      setIsTestingIp(false);
+    }
+  }, [getApiEndpoint, isCloudHosted]);
+
+  // Browser-side UDP streaming loop ONLY when using Cloud Run + Local LAN Bridge.
+  // In Docker / Local server mode (!isCloudHosted && !bridgeConnected), the Node server streams continuously in the background!
+  useEffect(() => {
+    if (!isStreaming) return;
+    if (!isCloudHosted && !bridgeConnected) return;
+
+    let cancelled = false;
+    const intervalMs = Math.max(33, Math.round(1000 / device.fps));
+
+    const timer = window.setInterval(async () => {
+      if (cancelled || inFlightFrameRef.current) return;
+      const dev = deviceRef.current;
+      if (!isValidPrivateLanIp(dev.ip)) {
+        setIsStreaming(false);
+        return;
+      }
+
+      const resampled = resampleLedArray(
+        colorsRef.current,
+        dev.razerOutputCount,
+        dev.reverseOrder
+      );
+      const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
+
+      inFlightFrameRef.current = true;
+      try {
+        const res = await fetch(getApiEndpoint('frame'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            ip: dev.ip,
+            colors: compactRgb,
+            gradient: dev.gradientMode,
+          }),
+        });
+        if (!res.ok) {
+          const data = await res.json().catch(() => ({}));
+          setLastError(data.error || 'UDP frame transmission failed.');
+        } else {
+          setFramesSent((n) => n + 1);
+        }
+      } catch (err) {
+        if (bridgeConnectedRef.current) setBridgeConnected(false);
+        setLastError(err instanceof Error ? err.message : 'Network error sending frame');
+      } finally {
+        inFlightFrameRef.current = false;
+      }
+    }, intervalMs);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(timer);
+    };
+  }, [isStreaming, isCloudHosted, bridgeConnected, device.fps, getApiEndpoint]);
+
+  const handleToggleStream = useCallback(async () => {
+    const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+
+    if (isStreaming) {
+      setIsStreaming(false);
+      if (useServerSideStream) {
+        setHeadlessStreaming(false);
+        try {
+          await fetch('/api/govee/stream/stop', { method: 'POST' });
+          const packet = buildRazerEnablePacket(false);
+          const { pt, json } = wrapRazerCommand(packet);
+          appendLog({
+            timestamp: Date.now(),
+            command: 'disable',
+            hexPreview: bytesToHex(packet),
+            base64Pt: pt,
+            jsonPayload: json,
+            byteLength: packet.length,
+            ledCount: 0,
+            checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
+          });
+        } catch (err) {
+          setLastError(err instanceof Error ? err.message : 'Failed to stop server stream');
+        }
+      } else {
+        await sendRazerMode(false);
+      }
+      return;
+    }
+
+    // Starting stream
+    if (isCloudHosted && !bridgeConnectedRef.current) {
+      const connected = await checkLocalBridge(true);
+      if (!connected) {
+        setActiveTab('lan');
+        setLastError(
+          'Cloud Run cannot reach your home Wi-Fi directly. Download and run govee-lan-bridge.mjs on your computer to stream live from this browser.'
+        );
+        return;
+      }
+    }
+
+    if (!isValidPrivateLanIp(deviceRef.current.ip)) {
+      setActiveTab('lan');
+      setLastError('Configure a valid private LAN IPv4 address (e.g. 192.168.1.50) to stream.');
+      return;
+    }
+
+    setLastError(null);
+    setFramesSent(0);
+
+    if (!isCloudHosted && !bridgeConnectedRef.current) {
+      // Start continuous 24/7 server-side streaming in Docker / Local mode
+      try {
+        const res = await fetch('/api/govee/stream/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            device: deviceRef.current,
+            layers: layersRef.current,
+            masterBrightness: brightnessRef.current,
+            activePresetId,
+            label: 'Live Server Stream',
+          }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          throw new Error(data.error || 'Failed to start server-side LAN stream');
+        }
+        setIsStreaming(true);
+        setHeadlessStreaming(true);
+        const packet = buildRazerEnablePacket(true);
+        const { pt, json } = wrapRazerCommand(packet);
+        appendLog({
+          timestamp: Date.now(),
+          command: 'enable',
+          hexPreview: bytesToHex(packet),
+          base64Pt: pt,
+          jsonPayload: json,
+          byteLength: packet.length,
+          ledCount: 0,
+          checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
+        });
+      } catch (err) {
+        setLastError(err instanceof Error ? err.message : 'Failed to start server stream');
+      }
+    } else {
+      await sendRazerMode(true);
+      setIsStreaming(true);
+    }
+  }, [
+    isStreaming,
+    sendRazerMode,
+    isCloudHosted,
+    checkLocalBridge,
+    activePresetId,
+    appendLog,
+  ]);
+
+  const handleDiscoverDevices = useCallback(async (): Promise<DiscoveredDevice[]> => {
+    if (isCloudHosted && !bridgeConnectedRef.current) {
+      const connected = await checkLocalBridge(true);
+      if (!connected) {
+        setLastError(
+          'Scan cannot reach your home Wi-Fi from Cloud Run. Start the Local LAN Bridge below (`node govee-lan-bridge.mjs`), then click Scan Local LAN again.'
+        );
+        return [];
+      }
+    }
+
+    setIsScanning(true);
+    setLastError(null);
+    try {
+      const res = await fetch(getApiEndpoint('discover'), { method: 'POST' });
+      const data = await res.json();
+      const found: DiscoveredDevice[] = Array.isArray(data.devices) ? data.devices : [];
+      setDiscoveredDevices(found);
+      if (found.length === 0) {
+        setLastError(
+          'No Govee devices replied to local multicast scan (239.255.255.250:4001). Confirm your computer is on the same Wi-Fi VLAN as the lights (not guest Wi-Fi/VPN) and LAN Control is enabled, or type the IP and click Test IP.'
+        );
+      }
+      return found;
+    } catch {
+      if (bridgeConnectedRef.current) setBridgeConnected(false);
+      setLastError('Unable to reach local UDP scanner. Make sure govee-lan-bridge.mjs is running.');
+      return [];
+    } finally {
+      setIsScanning(false);
+    }
+  }, [getApiEndpoint, isCloudHosted, checkLocalBridge]);
+
+  // Layer mutation handlers
+  const handleAddLayer = (type: EffectType) => {
+    const newLayer = createLayer(type);
+    setLayers((prev) => [...prev, newLayer]);
+    setSelectedLayerId(newLayer.id);
+    setActivePresetId(null);
+  };
+
+  const handleUpdateLayer = (id: string, patch: Partial<EffectLayer>) => {
+    setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
+    setActivePresetId(null);
+  };
+
+  const handleUpdateParam = <K extends keyof EffectParams>(
+    id: string,
+    key: K,
+    value: EffectParams[K]
+  ) => {
+    setLayers((prev) =>
+      prev.map((l) =>
+        l.id === id ? { ...l, params: { ...l.params, [key]: value } } : l
+      )
+    );
+    setActivePresetId(null);
+  };
+
+  const handleChangeEffectType = (id: string, nextType: EffectType) => {
+    const def = EFFECT_DEFINITIONS[nextType];
+    setLayers((prev) =>
+      prev.map((l) =>
+        l.id === id
+          ? {
+              ...l,
+              type: nextType,
+              name: def.label,
+              params: { ...def.defaultParams },
+            }
+          : l
+      )
+    );
+    setActivePresetId(null);
+  };
+
+  const handleResetLayerParams = (id: string) => {
+    setLayers((prev) =>
+      prev.map((l) => {
+        if (l.id !== id) return l;
+        return {
+          ...l,
+          params: { ...EFFECT_DEFINITIONS[l.type].defaultParams },
+        };
+      })
+    );
+  };
+
+  const handleToggleEnabled = (id: string) => {
+    setLayers((prev) =>
+      prev.map((l) => (l.id === id ? { ...l, enabled: !l.enabled } : l))
+    );
+  };
+
+  const handleToggleSolo = (id: string) => {
+    setLayers((prev) =>
+      prev.map((l) => (l.id === id ? { ...l, solo: !l.solo } : { ...l, solo: false }))
+    );
+  };
+
+  const handleMoveLayer = (id: string, direction: 'up' | 'down') => {
+    // Remember: in render order, index 0 is Base and last index is Top.
+    // Moving "up" visually means moving toward the end of the array!
+    setLayers((prev) => {
+      const idx = prev.findIndex((l) => l.id === id);
+      if (idx === -1) return prev;
+      const targetIdx = direction === 'up' ? idx + 1 : idx - 1;
+      if (targetIdx < 0 || targetIdx >= prev.length) return prev;
+      const copy = [...prev];
+      const [item] = copy.splice(idx, 1);
+      copy.splice(targetIdx, 0, item);
+      return copy;
+    });
+    setActivePresetId(null);
+  };
+
+  const handleDuplicateLayer = (id: string) => {
+    setLayers((prev) => {
+      const idx = prev.findIndex((l) => l.id === id);
+      if (idx === -1) return prev;
+      const orig = prev[idx];
+      const dup: EffectLayer = {
+        ...orig,
+        id: `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: `${orig.name} Copy`,
+        solo: false,
+        params: { ...orig.params },
+      };
+      const next = [...prev];
+      next.splice(idx + 1, 0, dup);
+      setSelectedLayerId(dup.id);
+      return next;
+    });
+    setActivePresetId(null);
+  };
+
+  const handleDeleteLayer = (id: string) => {
+    setLayers((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.filter((l) => l.id !== id);
+      if (selectedLayerId === id && next.length > 0) {
+        setSelectedLayerId(next[next.length - 1].id);
+      }
+      return next;
+    });
+    setActivePresetId(null);
+  };
+
+  // Presets handlers
+  const allPresets = useMemo(
+    () => [...BUILTIN_PRESETS, ...customPresets],
+    [customPresets]
+  );
+
+  const handleApplyPreset = useCallback((preset: ScenePreset) => {
+    const freshLayers = cloneLayers(preset.layers);
+    setLayers(freshLayers);
+    setMasterBrightness(preset.masterBrightness);
+    setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+    setActivePresetId(preset.id);
+    engineRef.current.reset();
+  }, []);
+
+  const executeScheduleRule = useCallback(
+    async (rule: ScheduleRule) => {
+      const timeLabel = new Date().toLocaleTimeString([], {
+        hour: 'numeric',
+        minute: '2-digit',
+        second: '2-digit',
+      });
+      const dev = deviceRef.current;
+      const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+      const canSendLan =
+        isValidPrivateLanIp(dev.ip) && (!isCloudHosted || bridgeConnectedRef.current);
+
+      if (rule.action === 'turn_off') {
+        setIsStreaming(false);
+        if (useServerSideStream) {
+          setHeadlessStreaming(false);
+          await fetch('/api/govee/stream/stop', { method: 'POST' }).catch(() => {});
+        }
+        if (canSendLan) {
+          if (!useServerSideStream) await sendRazerMode(false);
+          await sendPower(false);
+          setLastExecutedNote(
+            `${timeLabel} · "${rule.name}" stopped stream and turned OFF ${dev.ip}.`
+          );
+        } else {
+          setLastExecutedNote(
+            `${timeLabel} · "${rule.name}" stopped local stream (connect LAN Bridge or Docker to power off hardware).`
+          );
+        }
+        return;
+      }
+
+      if (rule.action === 'turn_on') {
+        setIsStreaming(false);
+        if (useServerSideStream) {
+          setHeadlessStreaming(false);
+          await fetch('/api/govee/stream/stop', { method: 'POST' }).catch(() => {});
+        }
+        if (canSendLan) {
+          if (!useServerSideStream) await sendRazerMode(false);
+          await sendPower(true);
+          setLastExecutedNote(`${timeLabel} · "${rule.name}" turned ON ${dev.ip}.`);
+        } else {
+          setLastExecutedNote(
+            `${timeLabel} · "${rule.name}" triggered Turn On (connect LAN Bridge or Docker to control hardware).`
+          );
+        }
+        return;
+      }
+
+      // start_scene
+      let sceneLabel = 'Current Studio Layers';
+      let targetLayers = layersRef.current;
+      let targetBrightness = brightnessRef.current;
+      let targetPresetId = activePresetId;
+
+      if (rule.presetId !== 'current') {
+        const match = allPresets.find((p) => p.id === rule.presetId);
+        if (match) {
+          handleApplyPreset(match);
+          sceneLabel = match.name;
+          targetLayers = cloneLayers(match.layers);
+          targetBrightness = match.masterBrightness;
+          targetPresetId = match.id;
+        }
+      }
+      setIsPlaying(true);
+
+      if (canSendLan) {
+        setFramesSent(0);
+        if (useServerSideStream) {
+          await fetch('/api/govee/stream/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              device: dev,
+              layers: targetLayers,
+              masterBrightness: targetBrightness,
+              activePresetId: targetPresetId,
+              label: rule.name,
+            }),
+          }).catch(() => {});
+          setIsStreaming(true);
+          setHeadlessStreaming(true);
+        } else {
+          await sendPower(true);
+          await sendRazerMode(true);
+          setIsStreaming(true);
+        }
+        setLastExecutedNote(
+          `${timeLabel} · "${rule.name}" started "${sceneLabel}" and began streaming to ${dev.ip}.`
+        );
+      } else {
+        setLastExecutedNote(
+          `${timeLabel} · "${rule.name}" loaded "${sceneLabel}" in preview (connect LAN Bridge or Docker to stream to hardware).`
+        );
+      }
+    },
+    [allPresets, activePresetId, handleApplyPreset, isCloudHosted, sendPower, sendRazerMode]
+  );
+
+  // Browser-side schedule evaluator (handles Cloud Run + Local Bridge mode; Docker/local executes headlessly in server.ts)
+  useEffect(() => {
+    if (!schedule.enabled) return;
+    if (!isCloudHosted && !bridgeConnected) return;
+
+    const timer = window.setInterval(() => {
+      const now = new Date();
+      const dow = now.getDay();
+      const minuteKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}:${now.getMinutes()}`;
+
+      if (triggeredBrowserKeysRef.current.size > 200) {
+        triggeredBrowserKeysRef.current.clear();
+      }
+
+      for (const rule of schedule.rules) {
+        if (!rule.enabled) continue;
+        if (!rule.daysOfWeek.includes(dow)) continue;
+        const resolved = resolveRuleTimeForDate(rule, now, schedule.location);
+        if (!resolved) continue;
+
+        if (
+          resolved.getHours() === now.getHours() &&
+          resolved.getMinutes() === now.getMinutes()
+        ) {
+          const key = `${rule.id}@${minuteKey}`;
+          if (!triggeredBrowserKeysRef.current.has(key)) {
+            triggeredBrowserKeysRef.current.add(key);
+            executeScheduleRule(rule);
+          }
+        }
+      }
+    }, 5000);
+
+    return () => window.clearInterval(timer);
+  }, [schedule, isCloudHosted, bridgeConnected, executeScheduleRule]);
+
+  const handleSaveCustomPreset = (name: string, description: string) => {
+    const created: ScenePreset = {
+      id: `custom-${Date.now()}`,
+      name,
+      category: 'Custom',
+      description,
+      masterBrightness,
+      layers: cloneLayers(layers),
+    };
+    setCustomPresets((prev) => [created, ...prev]);
+    setActivePresetId(created.id);
+
+    // Immediately persist on the server so it is globally available on any page load
+    fetch('/api/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: created }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok && Array.isArray(data.customPresets)) {
+          setCustomPresets(data.customPresets);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleDeleteCustomPreset = (id: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+    if (activePresetId === id) setActivePresetId(null);
+
+    // Immediately remove from server persistence
+    fetch(`/api/presets/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok && Array.isArray(data.customPresets)) {
+          setCustomPresets(data.customPresets);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleImportPreset = (imported: ScenePreset) => {
+    setCustomPresets((prev) => [imported, ...prev]);
+    handleApplyPreset(imported);
+
+    // Immediately persist imported JSON preset on the server so it is globally available
+    fetch('/api/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: imported }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok && Array.isArray(data.customPresets)) {
+          setCustomPresets(data.customPresets);
+        }
+      })
+      .catch(() => {});
+  };
+
+  const handleExportCurrentScene = () => {
+    const activeName =
+      allPresets.find((p) => p.id === activePresetId)?.name || 'Eave Studio Scene';
+    const payload = {
+      name: activeName,
+      description: 'Exported from Eave Studio',
+      masterBrightness,
+      layers,
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], {
+      type: 'application/json',
+    });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeName.toLowerCase().replace(/[^a-z0-9]+/g, '-')}.json`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(url);
+  };
+
+  const selectedLayer = layers.find((l) => l.id === selectedLayerId) || layers[layers.length - 1];
+  const currentKit = HARDWARE_KITS.find((k) => k.id === device.kitId);
+  const kitLabel = currentKit ? currentKit.label : `${device.ledCount} LEDs`;
+  const activeSceneName =
+    allPresets.find((p) => p.id === activePresetId)?.name || 'Custom Layered Scene';
+
+  return (
+    <div className="min-h-screen bg-[#0A0C10] text-[#E6EAF2] flex flex-col">
+      {/* Strict 3-Zone Top Bar Contract */}
+      <header className="sticky top-0 z-30 bg-[#0A0C10]/95 backdrop-blur border-b border-[#1D222E]">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
+          {/* Zone 1: Single-element brand wordmark */}
+          <button
+            type="button"
+            onClick={() => setActiveTab('studio')}
+            className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
+          >
+            Eave Studio
+          </button>
+
+          {/* Zone 2: Clean single-line navigation links */}
+          <nav
+            aria-label="Primary workspace navigation"
+            className="flex items-center gap-6 overflow-x-auto"
+          >
+            {(
+              [
+                { id: 'studio', label: 'Studio' },
+                { id: 'presets', label: 'Presets' },
+                { id: 'schedule', label: 'Schedule' },
+                { id: 'lan', label: 'LAN Output' },
+                { id: 'protocol', label: 'Protocol' },
+              ] as const
+            ).map((item) => {
+              const active = activeTab === item.id;
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => setActiveTab(item.id)}
+                  className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  {item.label}
+                  {active && (
+                    <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-500" />
+                  )}
+                </button>
+              );
+            })}
+          </nav>
+
+          {/* Zone 3: Single Primary Action */}
+          <div className="shrink-0">
+            <button
+              type="button"
+              onClick={handleToggleStream}
+              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                isStreaming
+                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                  : 'bg-amber-500 hover:bg-amber-400 text-[#0A0C10]'
+              }`}
+            >
+              <Radio className="w-3.5 h-3.5" />
+              <span>{isStreaming ? 'Stop Stream' : 'Stream to LAN'}</span>
+            </button>
+          </div>
+        </div>
+      </header>
+
+      {/* Main Content Container */}
+      <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 flex flex-col gap-5">
+        {/* Dominant Focal Anchor: Real-Time Architectural Roofline Preview */}
+        <RooflinePreview
+          colorsRef={colorsRef}
+          ledCount={device.ledCount}
+          isPlaying={isPlaying}
+          onTogglePlay={() => setIsPlaying((p) => !p)}
+          onResetEngine={() => engineRef.current.reset()}
+          masterBrightness={masterBrightness}
+          onMasterBrightnessChange={setMasterBrightness}
+          previewMode={previewMode}
+          onPreviewModeChange={setPreviewMode}
+          kitLabel={kitLabel}
+          activeLayerCount={layers.filter((l) => l.enabled).length}
+          isStreaming={isStreaming}
+        />
+
+        {/* Workspace Tab Views */}
+        {activeTab === 'studio' && (
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <div className="lg:col-span-4 xl:col-span-4">
+              <LayerStackPanel
+                layers={layers}
+                selectedLayerId={selectedLayer?.id || ''}
+                onSelectLayer={setSelectedLayerId}
+                onAddLayer={handleAddLayer}
+                onToggleEnabled={handleToggleEnabled}
+                onToggleSolo={handleToggleSolo}
+                onMoveLayer={handleMoveLayer}
+                onDuplicateLayer={handleDuplicateLayer}
+                onDeleteLayer={handleDeleteLayer}
+              />
+            </div>
+
+            <div className="lg:col-span-8 xl:col-span-8">
+              <LayerInspector
+                layer={selectedLayer}
+                layers={layers}
+                onSelectLayer={setSelectedLayerId}
+                onUpdateLayer={handleUpdateLayer}
+                onUpdateParam={handleUpdateParam}
+                onChangeEffectType={handleChangeEffectType}
+                onResetLayerParams={handleResetLayerParams}
+              />
+            </div>
+          </div>
+        )}
+
+        {activeTab === 'presets' && (
+          <PresetsPanel
+            presets={allPresets}
+            activePresetId={activePresetId}
+            onApplyPreset={handleApplyPreset}
+            onSaveCustomPreset={handleSaveCustomPreset}
+            onDeleteCustomPreset={handleDeleteCustomPreset}
+            onImportPreset={handleImportPreset}
+            onExportCurrentScene={handleExportCurrentScene}
+          />
+        )}
+
+        {activeTab === 'schedule' && (
+          <SchedulePanel
+            schedule={schedule}
+            onUpdateSchedule={setSchedule}
+            presets={allPresets}
+            onTestRuleNow={executeScheduleRule}
+            lastExecutedNote={lastExecutedNote}
+            isCloudHosted={isCloudHosted}
+            serverSyncedAt={serverSyncedAt}
+            headlessStreaming={headlessStreaming}
+          />
+        )}
+
+        {activeTab === 'lan' && (
+          <LanBridgePanel
+            device={device}
+            onUpdateDevice={(patch) => setDevice((prev) => ({ ...prev, ...patch }))}
+            isStreaming={isStreaming}
+            onToggleStream={handleToggleStream}
+            onSendRazerMode={sendRazerMode}
+            onSendPower={sendPower}
+            onTestDeviceStatus={testDeviceStatus}
+            isTestingIp={isTestingIp}
+            ipStatusResult={ipStatusResult}
+            onDiscoverDevices={handleDiscoverDevices}
+            discoveredDevices={discoveredDevices}
+            isScanning={isScanning}
+            lastError={lastError}
+            framesSent={framesSent}
+            layers={layers}
+            masterBrightness={masterBrightness}
+            activeSceneName={activeSceneName}
+            isCloudHosted={isCloudHosted}
+            isInIframe={isInIframe}
+            bridgeConnected={bridgeConnected}
+            bridgeUrl={bridgeUrl}
+            bridgeInterfaces={bridgeInterfaces}
+            bridgeError={bridgeError}
+            isCheckingBridge={isCheckingBridge}
+            onCheckLocalBridge={() => checkLocalBridge(false)}
+          />
+        )}
+
+        {activeTab === 'protocol' && (
+          <ProtocolInspectorPanel
+            device={device}
+            latestPacket={latestPacket}
+            packetLog={packetLog}
+          />
+        )}
+      </main>
+    </div>
+  );
+}

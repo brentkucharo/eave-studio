@@ -1,0 +1,63 @@
+{
+  "name": "Christmas Velvet Wave & Twinkle",
+  "description": "Slow rolling evergreen and ruby ribbon layered with red/green jewel twinkles and crisp snow glints.",
+  "masterBrightness": 95,
+  "layers": [
+    {
+      "id": "xmas-velvet-wave",
+      "name": "Evergreen & Ruby Wave",
+      "type": "gradient_wave",
+      "enabled": true,
+      "solo": false,
+      "opacity": 90,
+      "blendMode": "normal",
+      "params": {
+        "colorA": "#065F46",
+        "colorB": "#B91C1C",
+        "colorC": "#064E3B",
+        "speed": 14,
+        "scale": 72,
+        "softness": 92,
+        "direction": 1
+      }
+    },
+    {
+      "id": "xmas-velvet-twinkle",
+      "name": "Ruby & Emerald Twinkles",
+      "type": "twinkle",
+      "enabled": true,
+      "solo": false,
+      "opacity": 95,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FF2E43",
+        "colorB": "#22C55E",
+        "density": 42,
+        "fadeRateMin": 22,
+        "fadeRateMax": 58,
+        "attackSoftnessMin": 28,
+        "attackSoftnessMax": 72,
+        "peakIntensityMin": 60,
+        "peakIntensityMax": 100,
+        "colorVariance": 95,
+        "minSpacing": 2
+      }
+    },
+    {
+      "id": "xmas-velvet-glint",
+      "name": "Frost Glints",
+      "type": "sparkle_storm",
+      "enabled": true,
+      "solo": false,
+      "opacity": 50,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FFFFFF",
+        "colorB": "#FEF3C7",
+        "density": 18,
+        "fadeRate": 58,
+        "colorVariance": 30
+      }
+    }
+  ]
+}

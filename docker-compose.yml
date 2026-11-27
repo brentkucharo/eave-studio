@@ -1,0 +1,23 @@
+services:
+  eave-studio:
+    build: .
+    container_name: eave-studio
+    restart: unless-stopped
+    # Host networking lets Eave Studio send/receive Govee LAN UDP packets
+    # directly (multicast 239.255.255.250:4001/4002 & Razer UDP port 4003)
+    # on Linux / Raspberry Pi / Synology / Unraid with zero bridge scripts.
+    network_mode: host
+    # Note for Docker Desktop on Windows/macOS where host UDP multicast is limited:
+    # comment out `network_mode: host` above and uncomment `ports` below:
+    # ports:
+    #   - "3000:3000"
+    #   - "4002:4002/udp"
+    environment:
+      - NODE_ENV=production
+      - PORT=3000
+      - DATA_DIR=/app/data
+      # Set your local IANA timezone so Sunrise/Sunset and fixed timers match your clock:
+      # e.g. America/New_York, America/Chicago, America/Denver, America/Los_Angeles
+      - TZ=America/Los_Angeles
+    volumes:
+      - ./data:/app/data

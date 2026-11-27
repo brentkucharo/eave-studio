@@ -1,0 +1,6 @@
+{
+  "name": "Eave Studio — Govee Razer LAN Controller",
+  "description": "Real-time architectural lighting studio and layered effect engine for Govee Permanent Outdoor Lights Elite via the Razer LAN UDP protocol.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

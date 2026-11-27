@@ -1,0 +1,46 @@
+{
+  "name": "Christmas Classic Red & Green",
+  "description": "Traditional alternating crimson red and evergreen bulbs topped with snow-white random twinkles.",
+  "masterBrightness": 95,
+  "layers": [
+    {
+      "id": "xmas-classic-base",
+      "name": "Alternating Red & Green",
+      "type": "solid",
+      "enabled": true,
+      "solo": false,
+      "opacity": 100,
+      "blendMode": "normal",
+      "params": {
+        "colorA": "#DC2626",
+        "colorB": "#15803D",
+        "gapSize": 2,
+        "offset": 0,
+        "minBrightness": 74,
+        "maxBrightness": 82
+      }
+    },
+    {
+      "id": "xmas-classic-twinkle",
+      "name": "Snowlight Twinkle",
+      "type": "twinkle",
+      "enabled": true,
+      "solo": false,
+      "opacity": 90,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FFFFFF",
+        "colorB": "#FDE68A",
+        "density": 36,
+        "fadeRateMin": 26,
+        "fadeRateMax": 66,
+        "attackSoftnessMin": 20,
+        "attackSoftnessMax": 60,
+        "peakIntensityMin": 50,
+        "peakIntensityMax": 100,
+        "colorVariance": 45,
+        "minSpacing": 2
+      }
+    }
+  ]
+}

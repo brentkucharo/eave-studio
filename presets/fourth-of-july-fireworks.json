@@ -1,0 +1,65 @@
+{
+  "name": "4th of July Fireworks",
+  "description": "Flowing red, white, and navy banner with star-spangled twinkles and streaking firework rockets.",
+  "masterBrightness": 95,
+  "layers": [
+    {
+      "id": "july4-banner",
+      "name": "Red White & Blue Wave",
+      "type": "gradient_wave",
+      "enabled": true,
+      "solo": false,
+      "opacity": 90,
+      "blendMode": "normal",
+      "params": {
+        "colorA": "#DC2626",
+        "colorB": "#E2E8F0",
+        "colorC": "#1D4ED8",
+        "speed": 18,
+        "scale": 58,
+        "softness": 65,
+        "direction": 1
+      }
+    },
+    {
+      "id": "july4-stars",
+      "name": "Star-Spangled Twinkles",
+      "type": "twinkle",
+      "enabled": true,
+      "solo": false,
+      "opacity": 95,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FFFFFF",
+        "colorB": "#60A5FA",
+        "density": 44,
+        "fadeRateMin": 34,
+        "fadeRateMax": 78,
+        "attackSoftnessMin": 12,
+        "attackSoftnessMax": 44,
+        "peakIntensityMin": 60,
+        "peakIntensityMax": 100,
+        "colorVariance": 50,
+        "minSpacing": 2
+      }
+    },
+    {
+      "id": "july4-rockets",
+      "name": "Firework Trails",
+      "type": "meteor",
+      "enabled": true,
+      "solo": false,
+      "opacity": 90,
+      "blendMode": "add",
+      "params": {
+        "colorA": "#FFFFFF",
+        "colorB": "#EF4444",
+        "speed": 56,
+        "count": 2,
+        "tailLength": 12,
+        "colorVariance": 80,
+        "direction": 1
+      }
+    }
+  ]
+}
