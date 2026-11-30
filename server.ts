@@ -695,6 +695,10 @@ app.post('/api/schedule/sync', (req, res) => {
     headlessComboStepIndex = 0;
   }
 
+  if (req.body?.resetEngine === true) {
+    headlessEngine.reset();
+  }
+
   // If server stream is currently active and FPS changed, update interval timing smoothly
   if (headlessTimer && device && device.fps !== headlessFps) {
     attachHeadlessInterval();
@@ -802,6 +806,11 @@ app.post('/api/govee/stream/start', async (req, res) => {
   }
   if (typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null) {
     serverState.activePresetId = req.body.activePresetId;
+  }
+  if (typeof req.body?.comboStepIndex === 'number' && Number.isFinite(req.body.comboStepIndex)) {
+    headlessComboPresetId = serverState.activePresetId;
+    headlessComboStepIndex = Math.max(0, Math.floor(req.body.comboStepIndex));
+    headlessComboLastSwitchAt = Date.now();
   }
 
   const ip = validateTargetIp(serverState.device?.ip);
@@ -1131,10 +1140,14 @@ app.post('/api/govee/frame', async (req, res) => {
 });
 
 async function startServer() {
-  const distDir = path.resolve(__dirname, 'dist');
+  const distDir = process.env.STATIC_DIR
+    ? path.resolve(process.env.STATIC_DIR)
+    : path.resolve(__dirname, 'dist');
+  const bindHost = process.env.HOST || '0.0.0.0';
 
   if (!isProd) {
-    const { createServer: createViteServer } = await import('vite');
+    const vitePkg = 'vite';
+    const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
     const vite = await createViteServer({
       server: { middlewareMode: true },
       appType: 'spa',
@@ -1147,8 +1160,8 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Eave Studio server listening on http://0.0.0.0:${PORT}`);
+  app.listen(PORT, bindHost, () => {
+    console.log(`Eave Studio server listening on http://${bindHost}:${PORT}`);
   });
 }
 

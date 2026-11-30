@@ -6,3 +6,5 @@ data
 .env.*
 !.env.example
 *.log
+src-tauri
+scripts

@@ -531,10 +531,9 @@ export default function App() {
     }
   }, [colorPalette]);
 
-  // Debounced sync of schedule, device, layers, presets, and global palette to server
+  // Debounced sync of non-live metadata (schedule, device, presets, global palette) to server — always safe in Draft Mode
   useEffect(() => {
     if (!serverHydrated) return;
-    const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 400;
     const timer = window.setTimeout(() => {
       fetch('/api/schedule/sync', {
         method: 'POST',
@@ -542,12 +541,35 @@ export default function App() {
         body: JSON.stringify({
           schedule,
           device,
+          customPresets,
+          colorPalette,
+        }),
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (data?.ok) {
+            setServerSyncedAt(data.updatedAt || Date.now());
+            setHeadlessStreaming(Boolean(data.headlessStreaming));
+          }
+        })
+        .catch(() => {});
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [serverHydrated, schedule, device, customPresets, colorPalette]);
+
+  // Debounced sync of live scene state (layers, brightness, active preset/combo) ONLY when Live Sync is enabled (!isDraftMode)
+  useEffect(() => {
+    if (!serverHydrated || isDraftMode) return;
+    const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 350;
+    const timer = window.setTimeout(() => {
+      fetch('/api/schedule/sync', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
           layers,
           masterBrightness,
           activePresetId,
           comboStepIndex,
-          customPresets,
-          colorPalette,
         }),
       })
         .then((r) => r.json())
@@ -562,14 +584,11 @@ export default function App() {
     return () => window.clearTimeout(timer);
   }, [
     serverHydrated,
-    schedule,
-    device,
+    isDraftMode,
     layers,
     masterBrightness,
     activePresetId,
     comboStepIndex,
-    customPresets,
-    colorPalette,
     isStreaming,
     isCloudHosted,
     bridgeConnected,
@@ -822,7 +841,7 @@ export default function App() {
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [isStreaming, isCloudHosted, bridgeConnected, device.fps, getApiEndpoint]);
+  }, [isStreaming, isDraftMode, isCloudHosted, bridgeConnected, device.fps, getApiEndpoint]);
 
   const handleToggleStream = useCallback(async () => {
     const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
@@ -1120,13 +1139,60 @@ export default function App() {
 
   const handleGoLive = useCallback(async () => {
     const dev = deviceRef.current;
+    const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+
     if (!isValidPrivateLanIp(dev.ip)) {
       setLastError('Enter a valid private LAN IP address before going live.');
       setActiveTab('lan');
       return;
     }
     setLastError(null);
+
     try {
+      if (useServerSideStream) {
+        if (isStreaming) {
+          const res = await fetch('/api/schedule/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              device: dev,
+              layers: layersRef.current,
+              masterBrightness: brightnessRef.current,
+              activePresetId,
+              comboStepIndex,
+              resetEngine: true,
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data.error || 'Failed to push live scene to server stream');
+          }
+          setServerSyncedAt(data.updatedAt || Date.now());
+          setLastExecutedNote(`Pushed draft scene live to ${dev.ip}.`);
+        } else {
+          const res = await fetch('/api/govee/stream/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              device: dev,
+              layers: layersRef.current,
+              masterBrightness: brightnessRef.current,
+              activePresetId,
+              comboStepIndex,
+              label: 'Live Studio Stream',
+            }),
+          });
+          const data = await res.json().catch(() => ({}));
+          if (!res.ok) {
+            throw new Error(data.error || 'Failed to start live LAN stream');
+          }
+          setIsStreaming(true);
+          setHeadlessStreaming(true);
+          setLastExecutedNote(`Started live scene stream to ${dev.ip}.`);
+        }
+        return;
+      }
+
       const resampled = resampleLedArray(
         colorsRef.current,
         dev.razerOutputCount,
@@ -1159,7 +1225,7 @@ export default function App() {
       if (bridgeConnectedRef.current) setBridgeConnected(false);
       setLastError(err instanceof Error ? err.message : 'Go live failed');
     }
-  }, [getApiEndpoint]);
+  }, [getApiEndpoint, isCloudHosted, isStreaming, activePresetId, comboStepIndex]);
 
   // Presets & Preset Combo rotation handlers
   const handleApplyPreset = useCallback(
