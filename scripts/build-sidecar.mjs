@@ -61,6 +61,8 @@ const args = [
   '--compile',
   '--external',
   'vite',
+  '--define',
+  'process.env.NODE_ENV="production"',
   `--target=${bunTarget}`,
   path.join(rootDir, 'server.ts'),
   '--outfile',
@@ -69,7 +71,11 @@ const args = [
 
 console.log(`[Eave Desktop] Compiling standalone sidecar for ${rustTriple} (${bunTarget})...`);
 try {
-  execFileSync('bun', args, { stdio: 'inherit', cwd: rootDir });
+  execFileSync('bun', args, {
+    stdio: 'inherit',
+    cwd: rootDir,
+    env: { ...process.env, NODE_ENV: 'production' },
+  });
   if (!isWindowsTarget && fs.existsSync(outfile)) {
     fs.chmodSync(outfile, 0o755);
   }

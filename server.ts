@@ -31,8 +31,15 @@ import type {
   ScenePreset,
 } from './src/types/lighting.ts';
 
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = path.dirname(__filename);
+function resolveModuleDir(): string {
+  try {
+    return path.dirname(fileURLToPath(import.meta.url));
+  } catch {
+    return path.dirname(process.execPath);
+  }
+}
+
+const __dirname = resolveModuleDir();
 
 const isProd = process.env.NODE_ENV !== 'development';
 const isCloudHosted = Boolean(process.env.K_SERVICE);
@@ -1139,10 +1146,25 @@ app.post('/api/govee/frame', async (req, res) => {
   }
 });
 
+function resolveStaticDistDir(): string {
+  const candidates = [
+    process.env.STATIC_DIR ? path.resolve(process.env.STATIC_DIR) : null,
+    path.resolve(__dirname, 'dist'),
+    path.resolve(path.dirname(process.execPath), 'dist'),
+    path.resolve(path.dirname(process.execPath), 'resources', 'dist'),
+    path.resolve(path.dirname(process.execPath), '..', 'Resources', 'dist'),
+  ].filter((p): p is string => Boolean(p));
+
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return candidates[0] || path.resolve(__dirname, 'dist');
+}
+
 async function startServer() {
-  const distDir = process.env.STATIC_DIR
-    ? path.resolve(process.env.STATIC_DIR)
-    : path.resolve(__dirname, 'dist');
+  const distDir = resolveStaticDistDir();
   const bindHost = process.env.HOST || '0.0.0.0';
 
   if (!isProd) {
@@ -1154,14 +1176,21 @@ async function startServer() {
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
+    console.log(`[Eave Studio] Serving static UI from ${distDir}`);
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
       res.sendFile(path.join(distDir, 'index.html'));
     });
+  } else {
+    console.warn(`[Eave Studio] Static dist directory not found at ${distDir}`);
   }
 
-  app.listen(PORT, bindHost, () => {
+  const server = app.listen(PORT, bindHost, () => {
     console.log(`Eave Studio server listening on http://${bindHost}:${PORT}`);
+  });
+  server.on('error', (err) => {
+    console.error('[Eave Studio] HTTP server error:', err);
+    process.exit(1);
   });
 }
 

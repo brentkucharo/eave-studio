@@ -18,12 +18,15 @@ jobs:
           - platform: windows-latest
             target: x86_64-pc-windows-msvc
             artifact_name: Eave-Studio-Windows-x64
+            native_smoke_test: true
           - platform: macos-latest
             target: aarch64-apple-darwin
             artifact_name: Eave-Studio-macOS-AppleSilicon
+            native_smoke_test: true
           - platform: macos-latest
             target: x86_64-apple-darwin
             artifact_name: Eave-Studio-macOS-Intel
+            native_smoke_test: false
 
     runs-on: ${{ matrix.platform }}
 
@@ -47,11 +50,68 @@ jobs:
       - name: Install npm dependencies
         run: npm install --legacy-peer-deps
 
+      - name: Build frontend bundle
+        run: npm run build
+
       - name: Generate native app icons (.ico / .icns / PNGs)
         run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/app-icon.png
 
       - name: Compile standalone Eave Studio server sidecar
         run: node scripts/build-sidecar.mjs --target ${{ matrix.target }}
+
+      - name: Smoke-test compiled Windows sidecar
+        if: matrix.platform == 'windows-latest' && matrix.native_smoke_test
+        shell: pwsh
+        run: |
+          $env:NODE_ENV = "production"
+          $env:PORT = "3199"
+          $env:HOST = "127.0.0.1"
+          $env:DATA_DIR = "$env:TEMP\eave-smoke-data"
+          $env:STATIC_DIR = "$(Get-Location)\dist"
+          $proc = Start-Process -FilePath ".\src-tauri\binaries\eave-server-x86_64-pc-windows-msvc.exe" -PassThru -NoNewWindow
+          try {
+            $ok = $false
+            for ($i = 0; $i -lt 30; $i++) {
+              Start-Sleep -Milliseconds 300
+              try {
+                $resp = Invoke-WebRequest -Uri "http://127.0.0.1:3199/api/govee/health" -UseBasicParsing -TimeoutSec 2
+                if ($resp.StatusCode -eq 200 -and $resp.Content -match '"ok":true') {
+                  Write-Host "Windows sidecar health check passed: $($resp.Content)"
+                  $ok = $true
+                  break
+                }
+              } catch {}
+            }
+            if (-not $ok) {
+              throw "Windows sidecar failed to respond on http://127.0.0.1:3199/api/govee/health"
+            }
+          } finally {
+            if ($proc -and -not $proc.HasExited) {
+              Stop-Process -Id $proc.Id -Force
+            }
+          }
+
+      - name: Smoke-test compiled macOS sidecar
+        if: matrix.platform == 'macos-latest' && matrix.native_smoke_test
+        shell: bash
+        run: |
+          NODE_ENV=production PORT=3199 HOST=127.0.0.1 DATA_DIR=/tmp/eave-smoke-data STATIC_DIR="$(pwd)/dist" \
+            ./src-tauri/binaries/eave-server-${{ matrix.target }} &
+          PID=$!
+          trap "kill $PID 2>/dev/null || true" EXIT
+          OK=0
+          for i in $(seq 1 30); do
+            sleep 0.3
+            if curl -fsS http://127.0.0.1:3199/api/govee/health | grep -q '"ok":true'; then
+              echo "macOS sidecar health check passed"
+              OK=1
+              break
+            fi
+          done
+          if [ "$OK" -ne 1 ]; then
+            echo "macOS sidecar failed health check"
+            exit 1
+          fi
 
       - name: Build native WebView desktop installer
         run: npx --yes @tauri-apps/cli@2 build --target ${{ matrix.target }}
