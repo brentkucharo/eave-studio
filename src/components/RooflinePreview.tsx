@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Moon, Pause, Pin, PinOff, Play, RotateCcw, Sun } from 'lucide-react';
+import { Maximize2, Minimize2, Moon, Pause, Pin, PinOff, Play, Radio, RotateCcw, Sun, Zap } from 'lucide-react';
 import type { PreviewMode, RGB } from '../types/lighting';
 
 interface RooflinePreviewProps {
@@ -15,6 +15,9 @@ interface RooflinePreviewProps {
   kitLabel: string;
   activeLayerCount: number;
   isStreaming: boolean;
+  isDraftMode: boolean;
+  onToggleDraftMode: (draft: boolean) => void;
+  onGoLive: () => void;
 }
 
 interface LedPoint {
@@ -283,6 +286,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   kitLabel,
   activeLayerCount,
   isStreaming,
+  isDraftMode,
+  onToggleDraftMode,
+  onGoLive,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -653,11 +659,49 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
 
           <span className="hidden md:inline text-xs text-[#64748B] truncate">
             {kitLabel} · {activeLayerCount} {activeLayerCount === 1 ? 'layer' : 'layers'}
-            {isStreaming ? ' · Streaming UDP' : ''}
           </span>
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
+          {/* Draft Mode vs Live Sync Toggle & Go Live Button */}
+          <div className="flex items-center gap-1 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
+            <button
+              type="button"
+              onClick={() => onToggleDraftMode(true)}
+              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                isDraftMode
+                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                  : 'text-[#64748B] hover:text-[#CBD5E1]'
+              }`}
+              title="Draft mode: edits update web preview only without spamming lights over LAN"
+            >
+              Draft
+            </button>
+            <button
+              type="button"
+              onClick={() => onToggleDraftMode(false)}
+              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                !isDraftMode
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : 'text-[#64748B] hover:text-[#CBD5E1]'
+              }`}
+              title="Live sync mode: edits instantly stream to physical lights"
+            >
+              Live Sync
+            </button>
+          </div>
+
+          {isDraftMode && (
+            <button
+              type="button"
+              onClick={onGoLive}
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap cursor-pointer"
+              title="Push current preview frame immediately to physical lights"
+            >
+              <Zap className="w-3.5 h-3.5 fill-current" />
+              <span>Go Live</span>
+            </button>
+          )}
           {/* Master Brightness */}
           <div className="flex items-center gap-2">
             <label htmlFor="master-brightness" className="text-xs text-[#94A3B8] whitespace-nowrap">

@@ -81,10 +81,31 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                   ? Math.max(0, Math.min(100, Math.round(raw.opacity)))
                   : 100,
               blendMode: blend as ScenePreset['layers'][number]['blendMode'],
-              params: {
-                ...def.defaultParams,
-                ...(raw?.params && typeof raw.params === 'object' ? raw.params : {}),
-              },
+              params: (() => {
+                const rawParams =
+                  raw?.params && typeof raw.params === 'object'
+                    ? (raw.params as Record<string, unknown>)
+                    : {};
+                const sanitizedPucks: Record<string, string> = {};
+                if (rawParams.puckColors && typeof rawParams.puckColors === 'object') {
+                  for (const [k, v] of Object.entries(
+                    rawParams.puckColors as Record<string, unknown>
+                  )) {
+                    if (
+                      /^\d+$/.test(k) &&
+                      typeof v === 'string' &&
+                      /^#[0-9a-fA-F]{6}$/.test(v.trim())
+                    ) {
+                      sanitizedPucks[k] = v.trim();
+                    }
+                  }
+                }
+                return {
+                  ...def.defaultParams,
+                  ...rawParams,
+                  puckColors: sanitizedPucks,
+                };
+              })(),
             };
           });
 

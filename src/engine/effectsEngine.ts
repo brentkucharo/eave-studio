@@ -96,6 +96,7 @@ export function createBaseParams(overrides: Partial<EffectParams> = {}): EffectP
     zoneEnd: 100,
     feather: 8,
     offset: 0,
+    puckColors: {},
     ...overrides,
   };
 }
@@ -588,6 +589,22 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
       maxBrightness: 90,
     }),
   },
+  puck_painter: {
+    type: 'puck_painter',
+    label: 'Individual Pucks',
+    shortDesc: 'Select individual LED pucks or drag-select groups and assign custom colors to each one.',
+    colors: [
+      { key: 'colorA', label: 'Brush Color' },
+    ],
+    sliders: [
+      { key: 'maxBrightness', label: 'Intensity', min: 5, max: 100, step: 1, unit: '%' },
+    ],
+    defaultParams: createBaseParams({
+      colorA: '#FFE4B5',
+      maxBrightness: 100,
+      puckColors: {},
+    }),
+  },
 };
 
 export const EFFECT_LIST: EffectDefinition[] = [
@@ -601,6 +618,7 @@ export const EFFECT_LIST: EffectDefinition[] = [
   EFFECT_DEFINITIONS.breathe,
   EFFECT_DEFINITIONS.sparkle_storm,
   EFFECT_DEFINITIONS.zone_painter,
+  EFFECT_DEFINITIONS.puck_painter,
 ];
 
 interface TwinkleNode {
@@ -1080,6 +1098,25 @@ export class LightingEngine {
         }
         return out;
       }
+
+      case 'puck_painter': {
+        const level = (p.maxBrightness ?? 100) / 100;
+        const map = p.puckColors || {};
+        for (let i = 0; i < ledCount; i++) {
+          const hex = map[String(i)];
+          if (hex) {
+            const col = hexToRgb(hex);
+            out[i] = {
+              r: col.r * level,
+              g: col.g * level,
+              b: col.b * level,
+            };
+          } else {
+            out[i] = { r: 0, g: 0, b: 0 };
+          }
+        }
+        return out;
+      }
     }
   }
 
@@ -1151,7 +1188,15 @@ export function createLayer(type: EffectType, customName?: string): EffectLayer 
     enabled: true,
     solo: false,
     opacity: 100,
-    blendMode: type === 'twinkle' || type === 'meteor' || type === 'sparkle_storm' ? 'add' : 'normal',
-    params: { ...def.defaultParams },
+    blendMode:
+      type === 'twinkle' || type === 'meteor' || type === 'sparkle_storm'
+        ? 'add'
+        : type === 'puck_painter'
+          ? 'lighten'
+          : 'normal',
+    params: {
+      ...def.defaultParams,
+      puckColors: { ...(def.defaultParams.puckColors || {}) },
+    },
   };
 }

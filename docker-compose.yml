@@ -1,5 +1,10 @@
 services:
   eave-studio:
+    # Option A (Recommended for Dockge): Pull prebuilt image from GitHub Container Registry
+    # so clicking "Update" in Dockge pulls the latest GitHub push automatically:
+    # image: ghcr.io/<your-github-username>/<your-repo-name>:latest
+    #
+    # Option B: Build locally from source files in this folder:
     build: .
     container_name: eave-studio
     restart: unless-stopped

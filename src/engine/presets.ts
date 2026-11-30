@@ -1,5 +1,18 @@
-import type { HardwareKit, ScenePreset } from '../types/lighting.ts';
+import type { ColorSwatch, HardwareKit, ScenePreset } from '../types/lighting.ts';
 import { createBaseParams } from './effectsEngine.ts';
+
+export const DEFAULT_COLOR_PALETTE: ColorSwatch[] = [
+  { id: 'sw-2700k', name: '2700K Warm', hex: '#FFE4B5' },
+  { id: 'sw-champagne', name: 'Champagne', hex: '#FFF8E7' },
+  { id: 'sw-amber', name: 'Amber Gold', hex: '#FFB347' },
+  { id: 'sw-white', name: 'Pure White', hex: '#FFFFFF' },
+  { id: 'sw-ice', name: 'Glacier Ice', hex: '#7DD3FC' },
+  { id: 'sw-cobalt', name: 'Deep Cobalt', hex: '#1D4ED8' },
+  { id: 'sw-emerald', name: 'Pine Emerald', hex: '#10B981' },
+  { id: 'sw-crimson', name: 'Holiday Crimson', hex: '#DC2626' },
+  { id: 'sw-ember', name: 'Autumn Ember', hex: '#EA580C' },
+  { id: 'sw-violet', name: 'Aurora Violet', hex: '#7C3AED' },
+];
 
 export const HARDWARE_KITS: HardwareKit[] = [
   {

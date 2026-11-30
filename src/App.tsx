@@ -21,9 +21,10 @@ import {
   resampleLedArray,
   wrapRazerCommand,
 } from './engine/goveeProtocol';
-import { BUILTIN_PRESETS, HARDWARE_KITS } from './engine/presets';
+import { BUILTIN_PRESETS, DEFAULT_COLOR_PALETTE, HARDWARE_KITS } from './engine/presets';
 import { resolveRuleTimeForDate } from './engine/solarCalc';
 import type {
+  ColorSwatch,
   DeviceConfig,
   DiscoveredDevice,
   EffectLayer,
@@ -42,6 +43,7 @@ type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'protocol';
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
 const STORAGE_CUSTOM_PRESETS_KEY = 'eave-studio:custom-presets:v1';
 const STORAGE_SCHEDULE_KEY = 'eave-studio:schedule-config:v1';
+const STORAGE_PALETTE_KEY = 'eave-studio:color-palette:v1';
 
 const DEFAULT_SCHEDULE: ScheduleConfig = {
   enabled: false,
@@ -90,7 +92,10 @@ const DEFAULT_DEVICE: DeviceConfig = {
 function cloneLayers(layers: EffectLayer[]): EffectLayer[] {
   return layers.map((l) => ({
     ...l,
-    params: { ...l.params },
+    params: {
+      ...l.params,
+      puckColors: l.params.puckColors ? { ...l.params.puckColors } : {},
+    },
   }));
 }
 
@@ -120,6 +125,31 @@ function loadCustomPresets(): ScenePreset[] {
     return Array.isArray(parsed) ? parsed : [];
   } catch {
     return [];
+  }
+}
+
+function loadSavedPalette(): ColorSwatch[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_PALETTE_KEY);
+    if (!raw) return DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw }));
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw }));
+    return parsed
+      .filter(
+        (item): item is ColorSwatch =>
+          Boolean(item) &&
+          typeof item === 'object' &&
+          typeof item.id === 'string' &&
+          typeof item.hex === 'string' &&
+          /^#[0-9a-fA-F]{6}$/.test(item.hex)
+      )
+      .map((item) => ({
+        id: item.id,
+        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.hex.toUpperCase(),
+        hex: item.hex.toUpperCase(),
+      }));
+  } catch {
+    return DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw }));
   }
 }
 
@@ -166,7 +196,20 @@ export default function App() {
     defaultPreset.layers[defaultPreset.layers.length - 1].id
   );
   const [activePresetId, setActivePresetId] = useState<string | null>(defaultPreset.id);
+  const [isDraftMode, setIsDraftMode] = useState<boolean>(true);
   const [customPresets, setCustomPresets] = useState<ScenePreset[]>(loadCustomPresets);
+  const [colorPalette, setColorPalette] = useState<ColorSwatch[]>(loadSavedPalette);
+
+  const allPresets = useMemo(
+    () => [...BUILTIN_PRESETS, ...customPresets],
+    [customPresets]
+  );
+
+  const activePresetName = useMemo(() => {
+    if (!activePresetId) return undefined;
+    const match = allPresets.find((p) => p.id === activePresetId);
+    return match ? match.name : undefined;
+  }, [activePresetId, allPresets]);
   const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
@@ -358,6 +401,9 @@ export default function App() {
             ) {
               setActivePresetId(data.state.activePresetId);
             }
+            if (Array.isArray(data.state.colorPalette)) {
+              setColorPalette(data.state.colorPalette);
+            }
             setServerSyncedAt(data.state.updatedAt || Date.now());
           }
         }
@@ -442,7 +488,15 @@ export default function App() {
     }
   }, [schedule]);
 
-  // Debounced sync of schedule, device, layers, and presets to server (updates live Docker stream & persists on disk)
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_PALETTE_KEY, JSON.stringify(colorPalette));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [colorPalette]);
+
+  // Debounced sync of schedule, device, layers, presets, and global palette to server
   useEffect(() => {
     if (!serverHydrated) return;
     const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 400;
@@ -457,6 +511,7 @@ export default function App() {
           masterBrightness,
           activePresetId,
           customPresets,
+          colorPalette,
         }),
       })
         .then((r) => r.json())
@@ -477,6 +532,7 @@ export default function App() {
     masterBrightness,
     activePresetId,
     customPresets,
+    colorPalette,
     isStreaming,
     isCloudHosted,
     bridgeConnected,
@@ -679,7 +735,7 @@ export default function App() {
   // Browser-side UDP streaming loop ONLY when using Cloud Run + Local LAN Bridge.
   // In Docker / Local server mode (!isCloudHosted && !bridgeConnected), the Node server streams continuously in the background!
   useEffect(() => {
-    if (!isStreaming) return;
+    if (!isStreaming || isDraftMode) return;
     if (!isCloudHosted && !bridgeConnected) return;
 
     let cancelled = false;
@@ -868,12 +924,10 @@ export default function App() {
     const newLayer = createLayer(type);
     setLayers((prev) => [...prev, newLayer]);
     setSelectedLayerId(newLayer.id);
-    setActivePresetId(null);
   };
 
   const handleUpdateLayer = (id: string, patch: Partial<EffectLayer>) => {
     setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
-    setActivePresetId(null);
   };
 
   const handleUpdateParam = <K extends keyof EffectParams>(
@@ -886,7 +940,6 @@ export default function App() {
         l.id === id ? { ...l, params: { ...l.params, [key]: value } } : l
       )
     );
-    setActivePresetId(null);
   };
 
   const handleChangeEffectType = (id: string, nextType: EffectType) => {
@@ -898,21 +951,27 @@ export default function App() {
               ...l,
               type: nextType,
               name: def.label,
-              params: { ...def.defaultParams },
+              params: {
+                ...def.defaultParams,
+                puckColors: { ...(def.defaultParams.puckColors || {}) },
+              },
             }
           : l
       )
     );
-    setActivePresetId(null);
   };
 
   const handleResetLayerParams = (id: string) => {
     setLayers((prev) =>
       prev.map((l) => {
         if (l.id !== id) return l;
+        const defaults = EFFECT_DEFINITIONS[l.type].defaultParams;
         return {
           ...l,
-          params: { ...EFFECT_DEFINITIONS[l.type].defaultParams },
+          params: {
+            ...defaults,
+            puckColors: { ...(defaults.puckColors || {}) },
+          },
         };
       })
     );
@@ -943,7 +1002,6 @@ export default function App() {
       copy.splice(targetIdx, 0, item);
       return copy;
     });
-    setActivePresetId(null);
   };
 
   const handleDuplicateLayer = (id: string) => {
@@ -956,14 +1014,16 @@ export default function App() {
         id: `layer-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: `${orig.name} Copy`,
         solo: false,
-        params: { ...orig.params },
+        params: {
+          ...orig.params,
+          puckColors: orig.params.puckColors ? { ...orig.params.puckColors } : {},
+        },
       };
       const next = [...prev];
       next.splice(idx + 1, 0, dup);
       setSelectedLayerId(dup.id);
       return next;
     });
-    setActivePresetId(null);
   };
 
   const handleDeleteLayer = (id: string) => {
@@ -975,15 +1035,89 @@ export default function App() {
       }
       return next;
     });
-    setActivePresetId(null);
   };
 
-  // Presets handlers
-  const allPresets = useMemo(
-    () => [...BUILTIN_PRESETS, ...customPresets],
-    [customPresets]
-  );
+  const handleSaveActivePresetChanges = useCallback(() => {
+    if (!activePresetId) return;
+    const all = [...BUILTIN_PRESETS, ...customPresets];
+    const existing = all.find((p) => p.id === activePresetId);
+    if (existing && existing.id.startsWith('custom-')) {
+      const updated: ScenePreset = {
+        ...existing,
+        masterBrightness,
+        layers: cloneLayers(layers),
+      };
+      setCustomPresets((prev) => prev.map((p) => (p.id === existing.id ? updated : p)));
+      fetch('/api/presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset: updated }),
+      }).catch(() => {});
+      setLastExecutedNote(`Saved changes to custom preset "${updated.name}".`);
+    } else if (existing) {
+      const newCustom: ScenePreset = {
+        id: `custom-${Date.now()}`,
+        name: `${existing.name} (Custom)`,
+        category: 'Custom',
+        description: `Modified copy of ${existing.name}`,
+        masterBrightness,
+        layers: cloneLayers(layers),
+      };
+      setCustomPresets((prev) => [newCustom, ...prev]);
+      setActivePresetId(newCustom.id);
+      fetch('/api/presets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ preset: newCustom }),
+      }).catch(() => {});
+      setLastExecutedNote(`Saved changes as new custom preset "${newCustom.name}".`);
+    }
+  }, [activePresetId, customPresets, masterBrightness, layers]);
 
+  const handleGoLive = useCallback(async () => {
+    const dev = deviceRef.current;
+    if (!isValidPrivateLanIp(dev.ip)) {
+      setLastError('Enter a valid private LAN IP address before going live.');
+      setActiveTab('lan');
+      return;
+    }
+    setLastError(null);
+    try {
+      const resampled = resampleLedArray(
+        colorsRef.current,
+        dev.razerOutputCount,
+        dev.reverseOrder
+      );
+      const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
+
+      await fetch(getApiEndpoint('razer-mode'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: dev.ip, enabled: true }),
+      }).catch(() => {});
+
+      const res = await fetch(getApiEndpoint('frame'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ip: dev.ip,
+          colors: compactRgb,
+          gradient: dev.gradientMode,
+        }),
+      });
+      if (!res.ok) {
+        const data = await res.json().catch(() => ({}));
+        throw new Error(data.error || 'Failed to send live frame');
+      }
+      setFramesSent((n) => n + 1);
+      setLastExecutedNote(`Live frame successfully pushed to ${dev.ip}!`);
+    } catch (err) {
+      if (bridgeConnectedRef.current) setBridgeConnected(false);
+      setLastError(err instanceof Error ? err.message : 'Go live failed');
+    }
+  }, [getApiEndpoint]);
+
+  // Presets handlers
   const handleApplyPreset = useCallback((preset: ScenePreset) => {
     const freshLayers = cloneLayers(preset.layers);
     setLayers(freshLayers);
@@ -1215,6 +1349,49 @@ export default function App() {
     URL.revokeObjectURL(url);
   };
 
+  const persistPaletteToServer = useCallback((next: ColorSwatch[]) => {
+    fetch('/api/palette', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ colorPalette: next }),
+    }).catch(() => {});
+  }, []);
+
+  const handleAddPaletteSwatch = useCallback(
+    (hex: string, name?: string) => {
+      const normalized = hex.trim().toUpperCase();
+      if (!/^#[0-9A-F]{6}$/.test(normalized)) return;
+      const swatch: ColorSwatch = {
+        id: `sw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        name: name?.trim() ? name.trim().slice(0, 32) : normalized,
+        hex: normalized,
+      };
+      setColorPalette((prev) => {
+        const next = [...prev, swatch].slice(0, 48);
+        persistPaletteToServer(next);
+        return next;
+      });
+    },
+    [persistPaletteToServer]
+  );
+
+  const handleRemovePaletteSwatch = useCallback(
+    (id: string) => {
+      setColorPalette((prev) => {
+        const next = prev.filter((sw) => sw.id !== id);
+        persistPaletteToServer(next);
+        return next;
+      });
+    },
+    [persistPaletteToServer]
+  );
+
+  const handleResetPalette = useCallback(() => {
+    const defaults = DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw }));
+    setColorPalette(defaults);
+    persistPaletteToServer(defaults);
+  }, [persistPaletteToServer]);
+
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) || layers[layers.length - 1];
   const currentKit = HARDWARE_KITS.find((k) => k.id === device.kitId);
   const kitLabel = currentKit ? currentKit.label : `${device.ledCount} LEDs`;
@@ -1268,8 +1445,23 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Single Primary Action */}
-          <div className="shrink-0">
+          {/* Zone 3: Active Preset Save & Primary Action */}
+          <div className="flex items-center gap-3 shrink-0">
+            {activePresetName && (
+              <div className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#151A25] border border-[#232936] text-xs">
+                <span className="text-[#64748B]">Preset:</span>
+                <span className="font-semibold text-amber-300 truncate max-w-[140px]">{activePresetName}</span>
+                <button
+                  type="button"
+                  onClick={handleSaveActivePresetChanges}
+                  className="px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
+                  title="Save current adjustments back to this preset"
+                >
+                  Save Changes
+                </button>
+              </div>
+            )}
+
             <button
               type="button"
               onClick={handleToggleStream}
@@ -1302,6 +1494,9 @@ export default function App() {
           kitLabel={kitLabel}
           activeLayerCount={layers.filter((l) => l.enabled).length}
           isStreaming={isStreaming}
+          isDraftMode={isDraftMode}
+          onToggleDraftMode={setIsDraftMode}
+          onGoLive={handleGoLive}
         />
 
         {/* Workspace Tab Views */}
@@ -1324,12 +1519,17 @@ export default function App() {
             <div className="lg:col-span-8 xl:col-span-8">
               <LayerInspector
                 layer={selectedLayer}
+                ledCount={device.ledCount}
                 layers={layers}
                 onSelectLayer={setSelectedLayerId}
                 onUpdateLayer={handleUpdateLayer}
                 onUpdateParam={handleUpdateParam}
                 onChangeEffectType={handleChangeEffectType}
                 onResetLayerParams={handleResetLayerParams}
+                palette={colorPalette}
+                onAddSwatch={handleAddPaletteSwatch}
+                onRemoveSwatch={handleRemovePaletteSwatch}
+                onResetPalette={handleResetPalette}
               />
             </div>
           </div>

@@ -373,6 +373,21 @@ function renderLayer(layer, dt, n) {
     return out;
   }
 
+  if (layer.type === 'puck_painter') {
+    const lvl = (p.maxBrightness ?? 100) / 100;
+    const map = p.puckColors || {};
+    for (let i = 0; i < n; i++) {
+      const hex = map[String(i)];
+      if (hex) {
+        const col = hexToRgb(hex);
+        out[i] = { r: col.r * lvl, g: col.g * lvl, b: col.b * lvl };
+      } else {
+        out[i] = { r: 0, g: 0, b: 0 };
+      }
+    }
+    return out;
+  }
+
   // zone_painter fallback
   const zS = Math.min(p.zoneStart, p.zoneEnd) / 100;
   const zE = Math.max(p.zoneStart, p.zoneEnd) / 100;

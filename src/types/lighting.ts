@@ -4,6 +4,12 @@ export interface RGB {
   b: number; // 0-255
 }
 
+export interface ColorSwatch {
+  id: string;
+  name: string;
+  hex: string; // "#RRGGBB"
+}
+
 export type BlendMode = 'normal' | 'add' | 'screen' | 'multiply' | 'lighten';
 
 export type EffectType =
@@ -16,7 +22,8 @@ export type EffectType =
   | 'chase'
   | 'breathe'
   | 'sparkle_storm'
-  | 'zone_painter';
+  | 'zone_painter'
+  | 'puck_painter';
 
 export interface EffectParams {
   // Primary / secondary / tertiary colors (hex strings like "#FFE4B5")
@@ -49,6 +56,8 @@ export interface EffectParams {
   zoneEnd: number; // 0-100%
   feather: number; // 0-30%
   offset: number;
+  // Per-puck color overrides for Individual Pucks effect (0-based LED index string -> hex color)
+  puckColors?: Record<string, string>;
 }
 
 export interface EffectLayer {

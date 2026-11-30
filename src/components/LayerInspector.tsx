@@ -1,16 +1,29 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, RotateCcw, Sliders } from 'lucide-react';
 import { EFFECT_DEFINITIONS, EFFECT_LIST } from '../engine/effectsEngine';
-import type { BlendMode, EffectLayer, EffectParams, EffectType } from '../types/lighting';
+import type {
+  BlendMode,
+  ColorSwatch,
+  EffectLayer,
+  EffectParams,
+  EffectType,
+} from '../types/lighting';
+import { GlobalPaletteBar } from './GlobalPaletteBar';
+import { PuckPainterPanel } from './PuckPainterPanel';
 
 interface LayerInspectorProps {
   layer: EffectLayer | undefined;
+  ledCount: number;
   layers?: EffectLayer[];
   onSelectLayer?: (id: string) => void;
   onUpdateLayer: (id: string, patch: Partial<EffectLayer>) => void;
   onUpdateParam: <K extends keyof EffectParams>(id: string, key: K, value: EffectParams[K]) => void;
   onChangeEffectType: (id: string, nextType: EffectType) => void;
   onResetLayerParams: (id: string) => void;
+  palette: ColorSwatch[];
+  onAddSwatch: (hex: string, name?: string) => void;
+  onRemoveSwatch: (id: string) => void;
+  onResetPalette: () => void;
 }
 
 const BLEND_MODES: Array<{ id: BlendMode; label: string }> = [
@@ -21,28 +34,26 @@ const BLEND_MODES: Array<{ id: BlendMode; label: string }> = [
   { id: 'lighten', label: 'Max' },
 ];
 
-const ARCHITECTURAL_SWATCHES = [
-  { name: '2700K Warm', hex: '#FFE4B5' },
-  { name: 'Champagne', hex: '#FFF8E7' },
-  { name: 'Amber Gold', hex: '#FFB347' },
-  { name: 'Pure White', hex: '#FFFFFF' },
-  { name: 'Glacier Ice', hex: '#7DD3FC' },
-  { name: 'Deep Cobalt', hex: '#1D4ED8' },
-  { name: 'Pine Emerald', hex: '#10B981' },
-  { name: 'Holiday Crimson', hex: '#DC2626' },
-  { name: 'Autumn Ember', hex: '#EA580C' },
-  { name: 'Aurora Violet', hex: '#7C3AED' },
-];
-
 export const LayerInspector: React.FC<LayerInspectorProps> = ({
   layer,
+  ledCount,
   layers,
   onSelectLayer,
   onUpdateLayer,
   onUpdateParam,
   onChangeEffectType,
   onResetLayerParams,
+  palette,
+  onAddSwatch,
+  onRemoveSwatch,
+  onResetPalette,
 }) => {
+  const [targetColorKey, setTargetColorKey] = useState<'colorA' | 'colorB' | 'colorC'>('colorA');
+
+  useEffect(() => {
+    setTargetColorKey('colorA');
+  }, [layer?.id, layer?.type]);
+
   if (!layer) {
     return (
       <section className="flex flex-col items-center justify-center border border-[#202634] bg-[#11151E] rounded-lg p-10 text-center">
@@ -54,6 +65,9 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
 
   const def = EFFECT_DEFINITIONS[layer.type];
   const displayLayers = layers ? [...layers].reverse() : [];
+  const resolvedColorSlot =
+    def.colors.find((c) => c.key === targetColorKey) || def.colors[0];
+  const activeColorKey = resolvedColorSlot?.key ?? 'colorA';
 
   return (
     <section className="flex flex-col border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
@@ -173,67 +187,99 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             </div>
           </div>
 
-          {/* Color Pickers */}
-          <div className="space-y-3 pt-1">
-            <span className="block text-xs font-medium text-[#94A3B8]">Color Palette</span>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2.5">
-              {def.colors.map((colorSlot) => {
-                const value = layer.params[colorSlot.key];
-                return (
-                  <div
-                    key={colorSlot.key}
-                    className="flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#0D1017] border border-[#1E2430]"
-                  >
-                    <div className="flex items-center gap-2.5 min-w-0">
-                      <label className="relative w-7 h-7 rounded cursor-pointer overflow-hidden border border-white/20 shrink-0">
-                        <input
-                          type="color"
-                          value={value}
-                          onChange={(e) => onUpdateParam(layer.id, colorSlot.key, e.target.value)}
-                          className="absolute inset-0 w-10 h-10 -left-1.5 -top-1.5 cursor-pointer opacity-0"
-                          aria-label={colorSlot.label}
-                        />
-                        <span
-                          className="block w-full h-full"
-                          style={{ backgroundColor: value }}
-                        />
-                      </label>
-                      <span className="text-xs font-medium text-[#CBD5E1] truncate">
-                        {colorSlot.label}
+          {/* Color Pickers (hidden for Individual Pucks, which has integrated per-puck color controls) */}
+          {layer.type !== 'puck_painter' ? (
+            <div className="space-y-3 pt-1">
+              <span className="block text-xs font-medium text-[#94A3B8]">Color Palette</span>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2.5">
+                {def.colors.map((colorSlot) => {
+                  const value = layer.params[colorSlot.key];
+                  const isTargeted = def.colors.length > 1 && activeColorKey === colorSlot.key;
+                  return (
+                    <div
+                      key={colorSlot.key}
+                      onClick={() => setTargetColorKey(colorSlot.key)}
+                      className={`flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#0D1017] border transition-colors cursor-pointer ${
+                        isTargeted
+                          ? 'border-amber-500/50'
+                          : 'border-[#1E2430] hover:border-[#2C3548]'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <label
+                          className="relative w-7 h-7 rounded cursor-pointer overflow-hidden border border-white/20 shrink-0"
+                          onClick={(e) => e.stopPropagation()}
+                        >
+                          <input
+                            type="color"
+                            value={value}
+                            onChange={(e) => {
+                              setTargetColorKey(colorSlot.key);
+                              onUpdateParam(layer.id, colorSlot.key, e.target.value);
+                            }}
+                            className="absolute inset-0 w-10 h-10 -left-1.5 -top-1.5 cursor-pointer opacity-0"
+                            aria-label={colorSlot.label}
+                          />
+                          <span
+                            className="block w-full h-full"
+                            style={{ backgroundColor: value }}
+                          />
+                        </label>
+                        <span className="text-xs font-medium text-[#CBD5E1] truncate">
+                          {colorSlot.label}
+                        </span>
+                      </div>
+                      <span className="font-mono tabular-nums text-xs text-[#94A3B8] uppercase">
+                        {value}
                       </span>
                     </div>
-                    <span className="font-mono tabular-nums text-xs text-[#94A3B8] uppercase">
-                      {value}
-                    </span>
-                  </div>
-                );
-              })}
-            </div>
+                  );
+                })}
+              </div>
 
-            {/* Quick Architectural Swatches (applies to primary Color A) */}
-            <div className="pt-1">
-              <span className="block text-[11px] text-[#64748B] mb-1.5">
-                Quick Swatches (sets {def.colors[0]?.label})
-              </span>
-              <div className="flex flex-wrap items-center gap-1.5">
-                {ARCHITECTURAL_SWATCHES.map((sw) => (
-                  <button
-                    key={sw.hex}
-                    type="button"
-                    title={`${sw.name} (${sw.hex})`}
-                    onClick={() => onUpdateParam(layer.id, 'colorA', sw.hex)}
-                    className={`w-6 h-6 rounded border transition-transform hover:scale-110 cursor-pointer ${
-                      layer.params.colorA.toLowerCase() === sw.hex.toLowerCase()
-                        ? 'border-amber-400 ring-1 ring-amber-400/50'
-                        : 'border-white/15'
-                    }`}
-                    style={{ backgroundColor: sw.hex }}
-                    aria-label={`Set ${sw.name}`}
-                  />
-                ))}
+              {/* Editable Global Color Palette */}
+              <div className="pt-1">
+                <GlobalPaletteBar
+                  palette={palette}
+                  activeHex={layer.params[activeColorKey]}
+                  targetLabel={resolvedColorSlot ? `sets ${resolvedColorSlot.label}` : undefined}
+                  onSelectColor={(hex) => onUpdateParam(layer.id, activeColorKey, hex)}
+                  onAddSwatch={onAddSwatch}
+                  onRemoveSwatch={onRemoveSwatch}
+                  onResetPalette={onResetPalette}
+                />
               </div>
             </div>
-          </div>
+          ) : (
+            <div className="pt-1">
+              <div className="flex items-center justify-between mb-2">
+                <label
+                  htmlFor={`param-${layer.id}-maxBrightness`}
+                  className="text-xs font-medium text-[#94A3B8]"
+                >
+                  Puck Intensity
+                </label>
+                <span className="font-mono tabular-nums text-xs text-amber-300">
+                  {layer.params.maxBrightness ?? 100}%
+                </span>
+              </div>
+              <input
+                id={`param-${layer.id}-maxBrightness`}
+                type="range"
+                min={5}
+                max={100}
+                step={1}
+                value={layer.params.maxBrightness ?? 100}
+                onChange={(e) => onUpdateParam(layer.id, 'maxBrightness', Number(e.target.value))}
+                className="studio-slider w-full"
+              />
+              <p className="text-[11px] text-[#64748B] mt-3 leading-relaxed">
+                Unpainted pucks stay off on this layer. Use <span className="text-[#CBD5E1]">Max</span> or{' '}
+                <span className="text-[#CBD5E1]">Add</span> blend mode to layer accents over another effect, or{' '}
+                <span className="text-[#CBD5E1]">Normal</span> to black out unpainted pucks.
+              </p>
+            </div>
+          )}
         </div>
 
         {/* Right Sub-column: Effect Parameter Sliders (7 cols on xl) */}
@@ -256,8 +302,21 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             )}
           </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
-            {def.sliders.map((slider) => {
+          {layer.type === 'puck_painter' ? (
+            <PuckPainterPanel
+              ledCount={ledCount}
+              puckColors={layer.params.puckColors || {}}
+              brushColor={layer.params.colorA}
+              onChangeBrushColor={(hex) => onUpdateParam(layer.id, 'colorA', hex)}
+              onChangePuckColors={(next) => onUpdateParam(layer.id, 'puckColors', next)}
+              palette={palette}
+              onAddSwatch={onAddSwatch}
+              onRemoveSwatch={onRemoveSwatch}
+              onResetPalette={onResetPalette}
+            />
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-x-6 gap-y-4">
+              {def.sliders.map((slider) => {
               if (slider.kind === 'range') {
                 const rawMin = Number(layer.params[slider.minKey] ?? slider.min);
                 const rawMax = Number(layer.params[slider.maxKey] ?? slider.max);
@@ -375,6 +434,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               );
             })}
           </div>
+          )}
         </div>
       </div>
     </section>

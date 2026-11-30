@@ -18,9 +18,10 @@ import {
   resampleLedArray,
   wrapRazerCommand,
 } from './src/engine/goveeProtocol.ts';
-import { BUILTIN_PRESETS } from './src/engine/presets.ts';
+import { BUILTIN_PRESETS, DEFAULT_COLOR_PALETTE } from './src/engine/presets.ts';
 import { resolveRuleTimeForDate } from './src/engine/solarCalc.ts';
 import type {
+  ColorSwatch,
   DeviceConfig,
   DiscoveredDevice,
   EffectLayer,
@@ -52,8 +53,32 @@ interface PersistedServerState {
   masterBrightness: number;
   activePresetId: string | null;
   customPresets: ScenePreset[];
+  colorPalette: ColorSwatch[];
   isStreaming: boolean;
   updatedAt: number;
+}
+
+function sanitizeColorPalette(raw: unknown): ColorSwatch[] | null {
+  if (!Array.isArray(raw)) return null;
+  const result: ColorSwatch[] = [];
+  const seenIds = new Set<string>();
+  for (let i = 0; i < raw.length && result.length < 48; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const rawHex = typeof obj.hex === 'string' ? obj.hex.trim() : '';
+    if (!/^#[0-9a-fA-F]{6}$/.test(rawHex)) continue;
+    const hex = rawHex.toUpperCase();
+    const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `sw-${i}-${hex.slice(1)}`;
+    const id = seenIds.has(rawId) ? `${rawId}-${i}` : rawId;
+    seenIds.add(id);
+    const name =
+      typeof obj.name === 'string' && obj.name.trim()
+        ? obj.name.trim().slice(0, 32)
+        : hex;
+    result.push({ id, name, hex });
+  }
+  return result;
 }
 
 const defaultPreset = BUILTIN_PRESETS[0];
@@ -74,6 +99,7 @@ let serverState: PersistedServerState = {
   masterBrightness: defaultPreset.masterBrightness,
   activePresetId: defaultPreset.id,
   customPresets: [],
+  colorPalette: DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw })),
   isStreaming: false,
   updatedAt: 0,
 };
@@ -85,6 +111,7 @@ function loadPersistedState(): void {
     const raw = fs.readFileSync(STATE_FILE, 'utf8');
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
+      const loadedPalette = sanitizeColorPalette(parsed.colorPalette);
       serverState = {
         schedule: parsed.schedule ?? null,
         device: parsed.device ?? serverState.device,
@@ -101,6 +128,7 @@ function loadPersistedState(): void {
             ? parsed.activePresetId
             : serverState.activePresetId,
         customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
+        colorPalette: loadedPalette ?? serverState.colorPalette,
         isStreaming: Boolean(parsed.isStreaming),
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       };
@@ -500,6 +528,8 @@ app.post('/api/schedule/sync', (req, res) => {
     ? mergeCustomPresets(serverState.customPresets, req.body.customPresets)
     : serverState.customPresets;
 
+  const incomingPalette = sanitizeColorPalette(req.body?.colorPalette);
+
   serverState = {
     ...serverState,
     schedule,
@@ -514,6 +544,7 @@ app.post('/api/schedule/sync', (req, res) => {
         ? req.body.activePresetId
         : serverState.activePresetId,
     customPresets: nextCustomPresets,
+    colorPalette: incomingPalette ?? serverState.colorPalette,
     updatedAt: Date.now(),
   };
 
@@ -530,12 +561,29 @@ app.post('/api/schedule/sync', (req, res) => {
     isStreaming: Boolean(headlessTimer),
     framesSent: headlessFramesSent,
     customPresets: serverState.customPresets,
+    colorPalette: serverState.colorPalette,
   });
 });
 
 app.post('/api/schedule/stop-headless', (_req, res) => {
   stopHeadlessStream(true, true);
   res.json({ ok: true, headlessStreaming: false, isStreaming: false });
+});
+
+// Dedicated global color palette endpoint (persisted on server for all browsers)
+app.put('/api/palette', (req, res) => {
+  const sanitized = sanitizeColorPalette(req.body?.colorPalette);
+  if (!sanitized) {
+    res.status(400).json({ error: 'Valid colorPalette array is required.' });
+    return;
+  }
+  serverState.colorPalette = sanitized;
+  serverState.updatedAt = Date.now();
+  savePersistedState();
+  res.json({
+    ok: true,
+    colorPalette: serverState.colorPalette,
+  });
 });
 
 // Dedicated global presets endpoints (saved on server & available to all browsers on load)
