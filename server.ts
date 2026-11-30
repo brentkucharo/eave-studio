@@ -185,8 +185,88 @@ let headlessTimer: ReturnType<typeof setInterval> | null = null;
 let headlessFps = 20;
 let headlessFramesSent = 0;
 let headlessActiveRuleName: string | null = null;
+let headlessComboPresetId: string | null = null;
+let headlessComboStepIndex = 0;
+let headlessComboLastSwitchAt = 0;
 let lastScheduleEvent: { ruleName: string; action: string; triggeredAt: number } | null = null;
 const triggeredMinuteKeys = new Set<string>();
+
+function isComboPreset(preset: ScenePreset | null | undefined): boolean {
+  return Boolean(
+    preset && Array.isArray(preset.comboPresetIds) && preset.comboPresetIds.length >= 2
+  );
+}
+
+function getAllServerPresets(): ScenePreset[] {
+  return [...BUILTIN_PRESETS, ...serverState.customPresets];
+}
+
+function resolveServerComboPresets(combo: ScenePreset): ScenePreset[] {
+  if (!isComboPreset(combo) || !combo.comboPresetIds) return [];
+  const all = getAllServerPresets();
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const resolved: ScenePreset[] = [];
+  for (const id of combo.comboPresetIds) {
+    const match = byId.get(id);
+    if (match && !isComboPreset(match) && Array.isArray(match.layers) && match.layers.length > 0) {
+      resolved.push(match);
+    }
+  }
+  return resolved;
+}
+
+function syncHeadlessComboStep(now: number, forceInit = false): void {
+  const activeId = serverState.activePresetId;
+  if (!activeId) {
+    headlessComboPresetId = null;
+    return;
+  }
+
+  const activePreset = getAllServerPresets().find((p) => p.id === activeId);
+  if (!activePreset || !isComboPreset(activePreset)) {
+    headlessComboPresetId = null;
+    return;
+  }
+
+  const resolved = resolveServerComboPresets(activePreset);
+  if (resolved.length < 2) {
+    headlessComboPresetId = null;
+    return;
+  }
+
+  const intervalMs = Math.max(5, Math.min(86400, Number(activePreset.comboIntervalSec) || 60)) * 1000;
+
+  const switchedCombo = headlessComboPresetId !== activePreset.id;
+  if (forceInit || switchedCombo) {
+    headlessComboPresetId = activePreset.id;
+    headlessComboStepIndex = switchedCombo ? 0 : headlessComboStepIndex % resolved.length;
+    const target = resolved[headlessComboStepIndex];
+    serverState.layers = target.layers;
+    serverState.masterBrightness = target.masterBrightness;
+    headlessComboLastSwitchAt = now;
+    headlessEngine.reset();
+    return;
+  }
+
+  if (now - headlessComboLastSwitchAt >= intervalMs) {
+    let nextIdx: number;
+    if (activePreset.comboShuffle && resolved.length > 1) {
+      nextIdx = Math.floor(Math.random() * (resolved.length - 1));
+      if (nextIdx >= headlessComboStepIndex) nextIdx += 1;
+    } else {
+      nextIdx = (headlessComboStepIndex + 1) % resolved.length;
+    }
+    headlessComboStepIndex = nextIdx;
+    headlessComboLastSwitchAt = now;
+    const target = resolved[nextIdx];
+    serverState.layers = target.layers;
+    serverState.masterBrightness = target.masterBrightness;
+    headlessEngine.reset();
+    console.log(
+      `[Combo Rotation] "${activePreset.name}" -> "${target.name}" (${nextIdx + 1}/${resolved.length})`
+    );
+  }
+}
 
 function stopHeadlessStream(sendDisablePacket = false, persistStop = true): void {
   if (headlessTimer) {
@@ -194,6 +274,7 @@ function stopHeadlessStream(sendDisablePacket = false, persistStop = true): void
     headlessTimer = null;
   }
   headlessActiveRuleName = null;
+  headlessComboPresetId = null;
   if (persistStop && serverState.isStreaming) {
     serverState.isStreaming = false;
     serverState.updatedAt = Date.now();
@@ -218,13 +299,15 @@ function attachHeadlessInterval(): void {
   let lastTs = Date.now();
 
   headlessTimer = setInterval(() => {
+    const now = Date.now();
+    syncHeadlessComboStep(now, false);
+
     const currentDev = serverState.device;
     const currentLayers = serverState.layers;
     if (!currentDev || !isValidPrivateLanIp(currentDev.ip) || currentLayers.length === 0) {
       return;
     }
 
-    const now = Date.now();
     const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
 
@@ -253,6 +336,9 @@ async function startHeadlessSceneStream(
   resetEngine = true
 ): Promise<boolean> {
   const device = serverState.device;
+  // Ensure combo preset initializes its active step layers before starting
+  syncHeadlessComboStep(Date.now(), resetEngine);
+
   const layers = serverState.layers;
   if (!device || !isValidPrivateLanIp(device.ip) || layers.length === 0) return false;
 
@@ -260,6 +346,9 @@ async function startHeadlessSceneStream(
   if (resetEngine) {
     headlessEngine.reset();
   }
+  // Re-bind combo tracking after stopHeadlessStream cleared headlessComboPresetId
+  syncHeadlessComboStep(Date.now(), false);
+
   headlessActiveRuleName = ruleName;
   serverState.isStreaming = true;
   serverState.updatedAt = Date.now();
@@ -316,15 +405,28 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
   }
 
   if (rule.action === 'start_scene') {
-    const allPresets = [...BUILTIN_PRESETS, ...serverState.customPresets];
+    const allPresets = getAllServerPresets();
     const preset =
       rule.presetId !== 'current'
         ? allPresets.find((p) => p.id === rule.presetId)
         : null;
     if (preset) {
-      serverState.layers = preset.layers;
-      serverState.masterBrightness = preset.masterBrightness;
       serverState.activePresetId = preset.id;
+      if (isComboPreset(preset)) {
+        headlessComboPresetId = null;
+        headlessComboStepIndex = 0;
+        const resolved = resolveServerComboPresets(preset);
+        if (resolved.length > 0) {
+          serverState.layers = resolved[0].layers;
+          serverState.masterBrightness = resolved[0].masterBrightness;
+        } else if (preset.layers.length > 0) {
+          serverState.layers = preset.layers;
+          serverState.masterBrightness = preset.masterBrightness;
+        }
+      } else {
+        serverState.layers = preset.layers;
+        serverState.masterBrightness = preset.masterBrightness;
+      }
     }
     await startHeadlessSceneStream(rule.name, true);
   }
@@ -458,6 +560,49 @@ function sanitizeDeviceConfig(rawDevice: unknown, fallback: DeviceConfig | null)
   };
 }
 
+function sanitizeCustomPreset(raw: unknown): ScenePreset | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const p = raw as ScenePreset;
+  if (typeof p.id !== 'string' || !p.id.trim() || typeof p.name !== 'string') return null;
+
+  const rawComboIds = Array.isArray(p.comboPresetIds)
+    ? p.comboPresetIds
+        .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+        .map((id) => id.trim().slice(0, 64))
+        .slice(0, 32)
+    : [];
+
+  const isCombo = rawComboIds.length >= 2;
+  const validLayers = Array.isArray(p.layers) ? p.layers.slice(0, 16) : [];
+
+  if (!isCombo && validLayers.length === 0) {
+    return null;
+  }
+
+  const base: ScenePreset = {
+    id: p.id.trim().slice(0, 64),
+    name: p.name.trim().slice(0, 60) || (isCombo ? 'Preset Combo' : 'Custom Preset'),
+    category: isCombo ? 'Combo' : 'Custom',
+    description: typeof p.description === 'string' ? p.description.slice(0, 160) : '',
+    masterBrightness:
+      typeof p.masterBrightness === 'number'
+        ? Math.max(5, Math.min(100, Math.round(p.masterBrightness)))
+        : 95,
+    layers: validLayers,
+  };
+
+  if (isCombo) {
+    base.comboPresetIds = rawComboIds;
+    base.comboIntervalSec = Math.max(
+      5,
+      Math.min(86400, Math.round(Number(p.comboIntervalSec) || 60))
+    );
+    base.comboShuffle = Boolean(p.comboShuffle);
+  }
+
+  return base;
+}
+
 function mergeCustomPresets(existing: ScenePreset[], incoming: unknown): ScenePreset[] {
   if (!Array.isArray(incoming)) return existing;
   const byId = new Map<string, ScenePreset>();
@@ -465,26 +610,9 @@ function mergeCustomPresets(existing: ScenePreset[], incoming: unknown): ScenePr
     if (p && typeof p.id === 'string') byId.set(p.id, p);
   }
   for (const raw of incoming.slice(0, 64)) {
-    if (
-      raw &&
-      typeof raw === 'object' &&
-      typeof (raw as ScenePreset).id === 'string' &&
-      typeof (raw as ScenePreset).name === 'string' &&
-      Array.isArray((raw as ScenePreset).layers) &&
-      (raw as ScenePreset).layers.length > 0
-    ) {
-      const p = raw as ScenePreset;
-      byId.set(p.id, {
-        id: p.id.slice(0, 64),
-        name: p.name.trim().slice(0, 60) || 'Custom Preset',
-        category: 'Custom',
-        description: typeof p.description === 'string' ? p.description.slice(0, 160) : '',
-        masterBrightness:
-          typeof p.masterBrightness === 'number'
-            ? Math.max(5, Math.min(100, Math.round(p.masterBrightness)))
-            : 95,
-        layers: p.layers.slice(0, 16),
-      });
+    const sanitized = sanitizeCustomPreset(raw);
+    if (sanitized) {
+      byId.set(sanitized.id, sanitized);
     }
   }
   return Array.from(byId.values()).slice(0, 64);
@@ -530,6 +658,12 @@ app.post('/api/schedule/sync', (req, res) => {
 
   const incomingPalette = sanitizeColorPalette(req.body?.colorPalette);
 
+  const prevActivePresetId = serverState.activePresetId;
+  const nextActivePresetId =
+    typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null
+      ? req.body.activePresetId
+      : serverState.activePresetId;
+
   serverState = {
     ...serverState,
     schedule,
@@ -539,14 +673,27 @@ app.post('/api/schedule/sync', (req, res) => {
       typeof req.body?.masterBrightness === 'number'
         ? Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)))
         : serverState.masterBrightness,
-    activePresetId:
-      typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null
-        ? req.body.activePresetId
-        : serverState.activePresetId,
+    activePresetId: nextActivePresetId,
     customPresets: nextCustomPresets,
     colorPalette: incomingPalette ?? serverState.colorPalette,
     updatedAt: Date.now(),
   };
+
+  // Keep headless combo timer aligned when browser switches combo or advances step
+  if (typeof req.body?.comboStepIndex === 'number' && Number.isFinite(req.body.comboStepIndex)) {
+    const incomingStep = Math.max(0, Math.floor(req.body.comboStepIndex));
+    if (
+      nextActivePresetId !== prevActivePresetId ||
+      incomingStep !== headlessComboStepIndex
+    ) {
+      headlessComboPresetId = nextActivePresetId;
+      headlessComboStepIndex = incomingStep;
+      headlessComboLastSwitchAt = Date.now();
+    }
+  } else if (nextActivePresetId !== prevActivePresetId) {
+    headlessComboPresetId = null;
+    headlessComboStepIndex = 0;
+  }
 
   // If server stream is currently active and FPS changed, update interval timing smoothly
   if (headlessTimer && device && device.fps !== headlessFps) {
@@ -595,12 +742,14 @@ app.get('/api/presets', (_req, res) => {
 });
 
 app.post('/api/presets', (req, res) => {
-  const raw = req.body?.preset;
-  if (!raw || typeof raw !== 'object' || !Array.isArray(raw.layers) || raw.layers.length === 0) {
-    res.status(400).json({ error: 'Valid preset with layers array is required.' });
+  const sanitized = sanitizeCustomPreset(req.body?.preset);
+  if (!sanitized) {
+    res
+      .status(400)
+      .json({ error: 'Valid preset with layers array or at least 2 combo preset IDs is required.' });
     return;
   }
-  serverState.customPresets = mergeCustomPresets(serverState.customPresets, [raw]);
+  serverState.customPresets = mergeCustomPresets(serverState.customPresets, [sanitized]);
   serverState.updatedAt = Date.now();
   savePersistedState();
   res.json({

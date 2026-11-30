@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Radio } from 'lucide-react';
+import { Radio, Repeat, SkipForward } from 'lucide-react';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
 import { LayerStackPanel } from './components/LayerStackPanel';
@@ -99,6 +99,25 @@ function cloneLayers(layers: EffectLayer[]): EffectLayer[] {
   }));
 }
 
+function isComboPreset(preset: ScenePreset | null | undefined): boolean {
+  return Boolean(
+    preset && Array.isArray(preset.comboPresetIds) && preset.comboPresetIds.length >= 2
+  );
+}
+
+function resolveComboPresets(combo: ScenePreset, all: ScenePreset[]): ScenePreset[] {
+  if (!isComboPreset(combo) || !combo.comboPresetIds) return [];
+  const byId = new Map(all.map((p) => [p.id, p]));
+  const resolved: ScenePreset[] = [];
+  for (const id of combo.comboPresetIds) {
+    const match = byId.get(id);
+    if (match && !isComboPreset(match) && match.layers.length > 0) {
+      resolved.push(match);
+    }
+  }
+  return resolved;
+}
+
 function loadSavedDevice(): DeviceConfig {
   try {
     const raw = localStorage.getItem(STORAGE_DEVICE_KEY);
@@ -196,6 +215,8 @@ export default function App() {
     defaultPreset.layers[defaultPreset.layers.length - 1].id
   );
   const [activePresetId, setActivePresetId] = useState<string | null>(defaultPreset.id);
+  const [comboStepIndex, setComboStepIndex] = useState<number>(0);
+  const [comboLastSwitchAt, setComboLastSwitchAt] = useState<number>(() => Date.now());
   const [isDraftMode, setIsDraftMode] = useState<boolean>(true);
   const [customPresets, setCustomPresets] = useState<ScenePreset[]>(loadCustomPresets);
   const [colorPalette, setColorPalette] = useState<ColorSwatch[]>(loadSavedPalette);
@@ -205,11 +226,25 @@ export default function App() {
     [customPresets]
   );
 
-  const activePresetName = useMemo(() => {
-    if (!activePresetId) return undefined;
-    const match = allPresets.find((p) => p.id === activePresetId);
-    return match ? match.name : undefined;
-  }, [activePresetId, allPresets]);
+  const activePreset = useMemo(
+    () => (activePresetId ? allPresets.find((p) => p.id === activePresetId) || null : null),
+    [activePresetId, allPresets]
+  );
+
+  const activeComboSteps = useMemo(
+    () => (activePreset && isComboPreset(activePreset) ? resolveComboPresets(activePreset, allPresets) : []),
+    [activePreset, allPresets]
+  );
+
+  const activeComboSubPreset = useMemo(
+    () =>
+      activeComboSteps.length > 0
+        ? activeComboSteps[comboStepIndex % activeComboSteps.length]
+        : null,
+    [activeComboSteps, comboStepIndex]
+  );
+
+  const activePresetName = activePreset ? activePreset.name : undefined;
   const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
@@ -510,6 +545,7 @@ export default function App() {
           layers,
           masterBrightness,
           activePresetId,
+          comboStepIndex,
           customPresets,
           colorPalette,
         }),
@@ -531,6 +567,7 @@ export default function App() {
     layers,
     masterBrightness,
     activePresetId,
+    comboStepIndex,
     customPresets,
     colorPalette,
     isStreaming,
@@ -1041,30 +1078,37 @@ export default function App() {
     if (!activePresetId) return;
     const all = [...BUILTIN_PRESETS, ...customPresets];
     const existing = all.find((p) => p.id === activePresetId);
-    if (existing && existing.id.startsWith('custom-')) {
+    // If a combo preset is active, save edits to the currently playing sub-preset (never clobber comboPresetIds)
+    const targetPreset =
+      existing && isComboPreset(existing) ? activeComboSubPreset : existing;
+    if (!targetPreset) return;
+
+    if (targetPreset.id.startsWith('custom-')) {
       const updated: ScenePreset = {
-        ...existing,
+        ...targetPreset,
         masterBrightness,
         layers: cloneLayers(layers),
       };
-      setCustomPresets((prev) => prev.map((p) => (p.id === existing.id ? updated : p)));
+      setCustomPresets((prev) => prev.map((p) => (p.id === targetPreset.id ? updated : p)));
       fetch('/api/presets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ preset: updated }),
       }).catch(() => {});
       setLastExecutedNote(`Saved changes to custom preset "${updated.name}".`);
-    } else if (existing) {
+    } else {
       const newCustom: ScenePreset = {
         id: `custom-${Date.now()}`,
-        name: `${existing.name} (Custom)`,
+        name: `${targetPreset.name} (Custom)`,
         category: 'Custom',
-        description: `Modified copy of ${existing.name}`,
+        description: `Modified copy of ${targetPreset.name}`,
         masterBrightness,
         layers: cloneLayers(layers),
       };
       setCustomPresets((prev) => [newCustom, ...prev]);
-      setActivePresetId(newCustom.id);
+      if (!existing || !isComboPreset(existing)) {
+        setActivePresetId(newCustom.id);
+      }
       fetch('/api/presets', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -1072,7 +1116,7 @@ export default function App() {
       }).catch(() => {});
       setLastExecutedNote(`Saved changes as new custom preset "${newCustom.name}".`);
     }
-  }, [activePresetId, customPresets, masterBrightness, layers]);
+  }, [activePresetId, activeComboSubPreset, customPresets, masterBrightness, layers]);
 
   const handleGoLive = useCallback(async () => {
     const dev = deviceRef.current;
@@ -1117,15 +1161,82 @@ export default function App() {
     }
   }, [getApiEndpoint]);
 
-  // Presets handlers
-  const handleApplyPreset = useCallback((preset: ScenePreset) => {
-    const freshLayers = cloneLayers(preset.layers);
-    setLayers(freshLayers);
-    setMasterBrightness(preset.masterBrightness);
-    setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
-    setActivePresetId(preset.id);
-    engineRef.current.reset();
-  }, []);
+  // Presets & Preset Combo rotation handlers
+  const handleApplyPreset = useCallback(
+    (preset: ScenePreset) => {
+      if (isComboPreset(preset)) {
+        const resolved = resolveComboPresets(preset, allPresets);
+        const firstStep = resolved[0];
+        const sourceLayers = firstStep ? firstStep.layers : preset.layers;
+        const freshLayers = cloneLayers(sourceLayers);
+        if (freshLayers.length > 0) {
+          setLayers(freshLayers);
+          setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+        }
+        setMasterBrightness(firstStep ? firstStep.masterBrightness : preset.masterBrightness);
+        setActivePresetId(preset.id);
+        setComboStepIndex(0);
+        setComboLastSwitchAt(Date.now());
+        engineRef.current.reset();
+        return;
+      }
+
+      const freshLayers = cloneLayers(preset.layers);
+      setLayers(freshLayers);
+      setMasterBrightness(preset.masterBrightness);
+      setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+      setActivePresetId(preset.id);
+      setComboStepIndex(0);
+      engineRef.current.reset();
+    },
+    [allPresets]
+  );
+
+  const handleSelectComboStep = useCallback(
+    (stepIndex: number) => {
+      if (activeComboSteps.length === 0) return;
+      const safeIdx = ((stepIndex % activeComboSteps.length) + activeComboSteps.length) % activeComboSteps.length;
+      const target = activeComboSteps[safeIdx];
+      const freshLayers = cloneLayers(target.layers);
+      setLayers(freshLayers);
+      setMasterBrightness(target.masterBrightness);
+      setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+      setComboStepIndex(safeIdx);
+      setComboLastSwitchAt(Date.now());
+      engineRef.current.reset();
+    },
+    [activeComboSteps]
+  );
+
+  const handleSkipComboNext = useCallback(() => {
+    if (!activePreset || !isComboPreset(activePreset) || activeComboSteps.length < 2) return;
+    const currentIdx = comboStepIndex % activeComboSteps.length;
+    let nextIdx: number;
+    if (activePreset.comboShuffle) {
+      nextIdx = Math.floor(Math.random() * (activeComboSteps.length - 1));
+      if (nextIdx >= currentIdx) nextIdx += 1;
+    } else {
+      nextIdx = (currentIdx + 1) % activeComboSteps.length;
+    }
+    handleSelectComboStep(nextIdx);
+  }, [activePreset, activeComboSteps, comboStepIndex, handleSelectComboStep]);
+
+  // Automatic timed rotation when a Preset Combo is active and playing
+  useEffect(() => {
+    if (!isPlaying || !activePreset || !isComboPreset(activePreset) || activeComboSteps.length < 2) {
+      return;
+    }
+    const intervalMs =
+      Math.max(5, Math.min(86400, Number(activePreset.comboIntervalSec) || 60)) * 1000;
+    const elapsed = Date.now() - comboLastSwitchAt;
+    const delayMs = Math.max(250, intervalMs - elapsed);
+
+    const timer = window.setTimeout(() => {
+      handleSkipComboNext();
+    }, delayMs);
+
+    return () => window.clearTimeout(timer);
+  }, [isPlaying, activePreset, activeComboSteps.length, comboLastSwitchAt, handleSkipComboNext]);
 
   const executeScheduleRule = useCallback(
     async (rule: ScheduleRule) => {
@@ -1188,8 +1299,11 @@ export default function App() {
         if (match) {
           handleApplyPreset(match);
           sceneLabel = match.name;
-          targetLayers = cloneLayers(match.layers);
-          targetBrightness = match.masterBrightness;
+          const resolvedFirst = isComboPreset(match)
+            ? resolveComboPresets(match, allPresets)[0]
+            : match;
+          targetLayers = cloneLayers(resolvedFirst ? resolvedFirst.layers : match.layers);
+          targetBrightness = resolvedFirst ? resolvedFirst.masterBrightness : match.masterBrightness;
           targetPresetId = match.id;
         }
       }
@@ -1291,6 +1405,49 @@ export default function App() {
       .catch(() => {});
   };
 
+  const handleSaveComboPreset = (combo: ScenePreset, activateImmediately = false) => {
+    const resolvedFirst = resolveComboPresets(combo, allPresets)[0];
+    const normalized: ScenePreset = {
+      ...combo,
+      category: 'Combo',
+      masterBrightness: resolvedFirst ? resolvedFirst.masterBrightness : combo.masterBrightness,
+      layers: resolvedFirst ? cloneLayers(resolvedFirst.layers) : cloneLayers(combo.layers),
+    };
+
+    setCustomPresets((prev) => {
+      const exists = prev.some((p) => p.id === normalized.id);
+      return exists
+        ? prev.map((p) => (p.id === normalized.id ? normalized : p))
+        : [normalized, ...prev];
+    });
+
+    if (activateImmediately || activePresetId === normalized.id) {
+      if (resolvedFirst) {
+        const freshLayers = cloneLayers(resolvedFirst.layers);
+        setLayers(freshLayers);
+        setMasterBrightness(resolvedFirst.masterBrightness);
+        setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+      }
+      setActivePresetId(normalized.id);
+      setComboStepIndex(0);
+      setComboLastSwitchAt(Date.now());
+      engineRef.current.reset();
+    }
+
+    fetch('/api/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: normalized }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok && Array.isArray(data.customPresets)) {
+          setCustomPresets(data.customPresets);
+        }
+      })
+      .catch(() => {});
+  };
+
   const handleDeleteCustomPreset = (id: string) => {
     setCustomPresets((prev) => prev.filter((p) => p.id !== id));
     if (activePresetId === id) setActivePresetId(null);
@@ -1328,14 +1485,26 @@ export default function App() {
   };
 
   const handleExportCurrentScene = () => {
-    const activeName =
-      allPresets.find((p) => p.id === activePresetId)?.name || 'Eave Studio Scene';
-    const payload = {
-      name: activeName,
-      description: 'Exported from Eave Studio',
-      masterBrightness,
-      layers,
-    };
+    const current = allPresets.find((p) => p.id === activePresetId);
+    const activeName = current?.name || 'Eave Studio Scene';
+    const payload =
+      current && isComboPreset(current)
+        ? {
+            name: current.name,
+            category: 'Combo',
+            description: current.description || 'Exported preset combo from Eave Studio',
+            masterBrightness: current.masterBrightness,
+            comboPresetIds: current.comboPresetIds,
+            comboIntervalSec: current.comboIntervalSec,
+            comboShuffle: Boolean(current.comboShuffle),
+            layers,
+          }
+        : {
+            name: activeName,
+            description: 'Exported from Eave Studio',
+            masterBrightness,
+            layers,
+          };
     const blob = new Blob([JSON.stringify(payload, null, 2)], {
       type: 'application/json',
     });
@@ -1449,16 +1618,43 @@ export default function App() {
           <div className="flex items-center gap-3 shrink-0">
             {activePresetName && (
               <div className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#151A25] border border-[#232936] text-xs">
-                <span className="text-[#64748B]">Preset:</span>
-                <span className="font-semibold text-amber-300 truncate max-w-[140px]">{activePresetName}</span>
-                <button
-                  type="button"
-                  onClick={handleSaveActivePresetChanges}
-                  className="px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
-                  title="Save current adjustments back to this preset"
-                >
-                  Save Changes
-                </button>
+                {activePreset && isComboPreset(activePreset) ? (
+                  <>
+                    <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                    <span className="font-semibold text-amber-300 truncate max-w-[120px]">
+                      {activePresetName}
+                    </span>
+                    {activeComboSubPreset && (
+                      <span className="text-[#94A3B8] truncate max-w-[120px] hidden md:inline">
+                        · {activeComboSubPreset.name}
+                      </span>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleSkipComboNext}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
+                      title="Skip to the next preset in this combo"
+                    >
+                      <SkipForward className="w-3 h-3" />
+                      <span>Next</span>
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <span className="text-[#64748B]">Preset:</span>
+                    <span className="font-semibold text-amber-300 truncate max-w-[140px]">
+                      {activePresetName}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleSaveActivePresetChanges}
+                      className="px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
+                      title="Save current adjustments back to this preset"
+                    >
+                      Save Changes
+                    </button>
+                  </>
+                )}
               </div>
             )}
 
@@ -1539,8 +1735,14 @@ export default function App() {
           <PresetsPanel
             presets={allPresets}
             activePresetId={activePresetId}
+            activeComboStepIndex={comboStepIndex}
+            comboLastSwitchAt={comboLastSwitchAt}
+            isPlaying={isPlaying}
             onApplyPreset={handleApplyPreset}
+            onSelectComboStep={handleSelectComboStep}
+            onSkipComboNext={handleSkipComboNext}
             onSaveCustomPreset={handleSaveCustomPreset}
+            onSaveComboPreset={handleSaveComboPreset}
             onDeleteCustomPreset={handleDeleteCustomPreset}
             onImportPreset={handleImportPreset}
             onExportCurrentScene={handleExportCurrentScene}

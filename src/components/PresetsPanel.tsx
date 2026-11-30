@@ -1,38 +1,139 @@
-import React, { useState } from 'react';
-import { BookmarkPlus, Check, Download, Trash2, Upload } from 'lucide-react';
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  BookmarkPlus,
+  Check,
+  Download,
+  Layers,
+  Pencil,
+  Repeat,
+  Shuffle,
+  SkipForward,
+  Trash2,
+  Upload,
+  X,
+} from 'lucide-react';
 import { EFFECT_DEFINITIONS } from '../engine/effectsEngine';
 import type { ScenePreset } from '../types/lighting';
 
 interface PresetsPanelProps {
   presets: ScenePreset[];
   activePresetId: string | null;
+  activeComboStepIndex: number;
+  comboLastSwitchAt: number;
+  isPlaying: boolean;
   onApplyPreset: (preset: ScenePreset) => void;
+  onSelectComboStep: (stepIndex: number) => void;
+  onSkipComboNext: () => void;
   onSaveCustomPreset: (name: string, description: string) => void;
+  onSaveComboPreset: (combo: ScenePreset, activateImmediately?: boolean) => void;
   onDeleteCustomPreset: (id: string) => void;
   onImportPreset: (preset: ScenePreset) => void;
   onExportCurrentScene: () => void;
 }
 
-const CATEGORIES = ['All', 'Signature', 'Architectural', 'Seasonal', 'Custom'] as const;
+const CATEGORIES = ['All', 'Combo', 'Signature', 'Architectural', 'Seasonal', 'Custom'] as const;
+
+const INTERVAL_QUICK_PICKS: Array<{ label: string; seconds: number }> = [
+  { label: '15s', seconds: 15 },
+  { label: '30s', seconds: 30 },
+  { label: '1m', seconds: 60 },
+  { label: '5m', seconds: 300 },
+  { label: '15m', seconds: 900 },
+];
+
+function isComboPreset(preset: ScenePreset): boolean {
+  return Array.isArray(preset.comboPresetIds) && preset.comboPresetIds.length >= 2;
+}
+
+function formatInterval(totalSeconds: number): string {
+  const sec = Math.max(5, Math.round(totalSeconds));
+  if (sec < 60) return `${sec}s`;
+  const mins = Math.floor(sec / 60);
+  const rem = sec % 60;
+  if (rem === 0) return `${mins}m`;
+  return `${mins}m ${rem}s`;
+}
+
+function getPresetSwatches(preset: ScenePreset): string[] {
+  const colors = preset.layers.flatMap((l) =>
+    EFFECT_DEFINITIONS[l.type].colors.map((c) => l.params[c.key])
+  );
+  return Array.from(new Set(colors)).slice(0, 6);
+}
 
 export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   presets,
   activePresetId,
+  activeComboStepIndex,
+  comboLastSwitchAt,
+  isPlaying,
   onApplyPreset,
+  onSelectComboStep,
+  onSkipComboNext,
   onSaveCustomPreset,
+  onSaveComboPreset,
   onDeleteCustomPreset,
   onImportPreset,
   onExportCurrentScene,
 }) => {
   const [filter, setFilter] = useState<(typeof CATEGORIES)[number]>('All');
+  const [sidebarMode, setSidebarMode] = useState<'scene' | 'combo'>('scene');
+
+  // Save current scene form state
   const [newName, setNewName] = useState('');
   const [newDesc, setNewDesc] = useState('');
-  const [importError, setImportError] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
 
-  const filtered = filter === 'All' ? presets : presets.filter((p) => p.category === filter);
+  // Create / Edit Preset Combo form state
+  const [editingComboId, setEditingComboId] = useState<string | null>(null);
+  const [comboName, setComboName] = useState('');
+  const [comboDesc, setComboDesc] = useState('');
+  const [comboPresetIds, setComboPresetIds] = useState<string[]>([]);
+  const [intervalValue, setIntervalValue] = useState<number>(60);
+  const [intervalUnit, setIntervalUnit] = useState<'sec' | 'min'>('sec');
+  const [comboShuffle, setComboShuffle] = useState<boolean>(false);
+  const [comboSavedNotice, setComboSavedNotice] = useState<string | null>(null);
 
-  const handleSave = (e: React.FormEvent) => {
+  const [importError, setImportError] = useState<string | null>(null);
+  const [nowTs, setNowTs] = useState<number>(() => Date.now());
+
+  const presetById = useMemo(
+    () => new Map(presets.map((p) => [p.id, p])),
+    [presets]
+  );
+
+  // Non-combo presets available to include in a combo
+  const selectablePresets = useMemo(
+    () => presets.filter((p) => !isComboPreset(p)),
+    [presets]
+  );
+
+  const activePreset = activePresetId ? presetById.get(activePresetId) || null : null;
+  const isActiveCombo = Boolean(activePreset && isComboPreset(activePreset));
+
+  // Tick countdown once per second only when an active combo is playing
+  useEffect(() => {
+    if (!isActiveCombo || !isPlaying) return;
+    setNowTs(Date.now());
+    const timer = window.setInterval(() => {
+      setNowTs(Date.now());
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [isActiveCombo, isPlaying, comboLastSwitchAt]);
+
+  const filtered =
+    filter === 'All'
+      ? presets
+      : presets.filter((p) => (filter === 'Combo' ? isComboPreset(p) : p.category === filter));
+
+  const computedIntervalSec = Math.max(
+    5,
+    Math.min(86400, Math.round((Number(intervalValue) || 0) * (intervalUnit === 'min' ? 60 : 1)))
+  );
+
+  const handleSaveScene = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) return;
@@ -43,6 +144,99 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
     setTimeout(() => setSavedNotice(false), 2000);
   };
 
+  const resetComboForm = () => {
+    setEditingComboId(null);
+    setComboName('');
+    setComboDesc('');
+    setComboPresetIds([]);
+    setIntervalValue(60);
+    setIntervalUnit('sec');
+    setComboShuffle(false);
+  };
+
+  const handleStartEditCombo = (preset: ScenePreset) => {
+    if (!isComboPreset(preset)) return;
+    const sec = Math.max(5, Math.round(preset.comboIntervalSec || 60));
+    setEditingComboId(preset.id);
+    setComboName(preset.name);
+    setComboDesc(preset.description || '');
+    setComboPresetIds([...(preset.comboPresetIds || [])]);
+    if (sec >= 60 && sec % 60 === 0) {
+      setIntervalUnit('min');
+      setIntervalValue(sec / 60);
+    } else {
+      setIntervalUnit('sec');
+      setIntervalValue(sec);
+    }
+    setComboShuffle(Boolean(preset.comboShuffle));
+    setSidebarMode('combo');
+  };
+
+  const handleTogglePresetInCombo = (id: string) => {
+    setComboPresetIds((prev) =>
+      prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]
+    );
+  };
+
+  const handleMoveComboItem = (index: number, direction: 'up' | 'down') => {
+    setComboPresetIds((prev) => {
+      const target = direction === 'up' ? index - 1 : index + 1;
+      if (target < 0 || target >= prev.length) return prev;
+      const next = [...prev];
+      const [moved] = next.splice(index, 1);
+      next.splice(target, 0, moved);
+      return next;
+    });
+  };
+
+  const handleRemoveComboItem = (index: number) => {
+    setComboPresetIds((prev) => prev.filter((_, idx) => idx !== index));
+  };
+
+  const handleApplyQuickInterval = (seconds: number) => {
+    if (seconds >= 60 && seconds % 60 === 0) {
+      setIntervalUnit('min');
+      setIntervalValue(seconds / 60);
+    } else {
+      setIntervalUnit('sec');
+      setIntervalValue(seconds);
+    }
+  };
+
+  const handleSubmitCombo = (activateImmediately: boolean) => {
+    const trimmed = comboName.trim();
+    if (!trimmed || comboPresetIds.length < 2) return;
+
+    const firstValid = comboPresetIds
+      .map((id) => presetById.get(id))
+      .find((p): p is ScenePreset => Boolean(p && p.layers.length > 0));
+
+    const combo: ScenePreset = {
+      id: editingComboId || `combo-${Date.now()}`,
+      name: trimmed.slice(0, 60),
+      category: 'Combo',
+      description:
+        comboDesc.trim().slice(0, 160) ||
+        `Rotates ${comboPresetIds.length} presets every ${formatInterval(computedIntervalSec)}.`,
+      masterBrightness: firstValid ? firstValid.masterBrightness : 95,
+      layers: firstValid ? firstValid.layers : [],
+      comboPresetIds: [...comboPresetIds],
+      comboIntervalSec: computedIntervalSec,
+      comboShuffle,
+    };
+
+    onSaveComboPreset(combo, activateImmediately);
+    setComboSavedNotice(
+      editingComboId
+        ? 'Combo updated'
+        : activateImmediately
+          ? 'Combo saved & rotating'
+          : 'Combo saved'
+    );
+    resetComboForm();
+    setTimeout(() => setComboSavedNotice(null), 2200);
+  };
+
   const handleFileImport = (e: React.ChangeEvent<HTMLInputElement>) => {
     setImportError(null);
     const file = e.target.files?.[0];
@@ -51,9 +245,53 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
     reader.onload = () => {
       try {
         const parsed = JSON.parse(String(reader.result));
-        if (!parsed || !Array.isArray(parsed.layers) || parsed.layers.length === 0) {
-          throw new Error('Scene JSON must include a non-empty layers array.');
+        if (!parsed || typeof parsed !== 'object') {
+          throw new Error('Invalid scene JSON file.');
         }
+
+        const importedComboIds: string[] = Array.isArray(parsed.comboPresetIds)
+          ? parsed.comboPresetIds
+              .filter((id: unknown): id is string => typeof id === 'string' && id.trim().length > 0)
+              .map((id: string) => id.trim().slice(0, 64))
+              .slice(0, 32)
+          : [];
+
+        if (importedComboIds.length >= 2) {
+          const firstValid = importedComboIds
+            .map((id) => presetById.get(id))
+            .find((p): p is ScenePreset => Boolean(p && p.layers.length > 0));
+          const intervalSec = Math.max(
+            5,
+            Math.min(86400, Math.round(Number(parsed.comboIntervalSec) || 60))
+          );
+          const importedCombo: ScenePreset = {
+            id: `combo-import-${Date.now()}`,
+            name:
+              typeof parsed.name === 'string' && parsed.name.trim()
+                ? parsed.name.trim().slice(0, 60)
+                : 'Imported Combo',
+            category: 'Combo',
+            description:
+              typeof parsed.description === 'string'
+                ? parsed.description.slice(0, 160)
+                : `Rotates ${importedComboIds.length} presets every ${formatInterval(intervalSec)}.`,
+            masterBrightness:
+              typeof parsed.masterBrightness === 'number'
+                ? Math.max(5, Math.min(100, Math.round(parsed.masterBrightness)))
+                : firstValid?.masterBrightness || 95,
+            layers: firstValid ? firstValid.layers : [],
+            comboPresetIds: importedComboIds,
+            comboIntervalSec: intervalSec,
+            comboShuffle: Boolean(parsed.comboShuffle),
+          };
+          onImportPreset(importedCombo);
+          return;
+        }
+
+        if (!Array.isArray(parsed.layers) || parsed.layers.length === 0) {
+          throw new Error('Scene JSON must include a non-empty layers array or comboPresetIds.');
+        }
+
         const validBlendModes = new Set(['normal', 'add', 'screen', 'multiply', 'lighten']);
         const sanitizedLayers = parsed.layers
           .slice(0, 12)
@@ -136,18 +374,18 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   };
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
+    <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
       {/* Preset Library (8 cols) */}
       <section className="lg:col-span-8 border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
         <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 border-b border-[#1D222E]">
           <div>
             <h2 className="text-base font-semibold text-[#F8FAFC]">Layered Scene Presets</h2>
             <p className="text-xs text-[#64748B] mt-0.5">
-              Click any preset to load its full layer stack into the live preview.
+              Load any scene or start a preset combo to automatically rotate between referenced presets.
             </p>
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-[#0A0C10] border border-[#202634] rounded-md">
+          <div className="flex items-center gap-1 p-1 bg-[#0A0C10] border border-[#202634] rounded-md overflow-x-auto">
             {CATEGORIES.map((cat) => (
               <button
                 key={cat}
@@ -166,17 +404,184 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
         </div>
 
         {filtered.length === 0 ? (
-          <div className="p-10 text-center text-sm text-[#64748B]">
-            No presets in this category yet. Save your current layer stack on the right.
+          <div className="p-10 text-center text-sm text-[#64748B] space-y-3">
+            <p>
+              {filter === 'Combo'
+                ? 'No preset combos created yet. Select multiple presets in the Combo Builder to create a rotating sequence.'
+                : 'No presets in this category yet. Save your current layer stack on the right.'}
+            </p>
+            {filter === 'Combo' && (
+              <button
+                type="button"
+                onClick={() => setSidebarMode('combo')}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer"
+              >
+                <Repeat className="w-3.5 h-3.5" />
+                <span>Open Combo Builder</span>
+              </button>
+            )}
           </div>
         ) : (
           <div className="divide-y divide-[#1A1F2B]">
             {filtered.map((preset) => {
               const isActive = preset.id === activePresetId;
-              const paletteColors = preset.layers.flatMap((l) =>
-                EFFECT_DEFINITIONS[l.type].colors.map((c) => l.params[c.key])
-              );
-              const uniqueColors = Array.from(new Set(paletteColors)).slice(0, 6);
+              const combo = isComboPreset(preset);
+
+              if (combo) {
+                const referencedIds = preset.comboPresetIds || [];
+                const resolvedSteps = referencedIds
+                  .map((id) => presetById.get(id))
+                  .filter((p): p is ScenePreset => Boolean(p && !isComboPreset(p)));
+                const comboColors = Array.from(
+                  new Set(resolvedSteps.flatMap((p) => getPresetSwatches(p)))
+                ).slice(0, 8);
+                const intervalSec = Math.max(5, Math.round(preset.comboIntervalSec || 60));
+                const activeResolvedIdx =
+                  resolvedSteps.length > 0 ? activeComboStepIndex % resolvedSteps.length : 0;
+                const remainingSec =
+                  isActive && isPlaying
+                    ? Math.max(
+                        0,
+                        Math.ceil((comboLastSwitchAt + intervalSec * 1000 - nowTs) / 1000)
+                      )
+                    : intervalSec;
+
+                return (
+                  <div
+                    key={preset.id}
+                    className={`flex flex-col sm:flex-row sm:items-center justify-between gap-4 px-5 py-4 transition-colors ${
+                      isActive ? 'bg-[#171D2B]' : 'hover:bg-[#141925]'
+                    }`}
+                  >
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                          <h3 className="text-sm font-semibold text-[#F1F5F9] truncate">
+                            {preset.name}
+                          </h3>
+                        </div>
+                        <span className="text-xs text-[#64748B] font-mono tabular-nums whitespace-nowrap">
+                          Combo · {resolvedSteps.length} presets · every {formatInterval(intervalSec)}
+                          {preset.comboShuffle ? ' · Shuffle' : ''}
+                        </span>
+                        {isActive && resolvedSteps.length >= 2 && (
+                          <span className="text-xs text-amber-400 font-mono tabular-nums whitespace-nowrap">
+                            {isPlaying ? `Next in ${formatInterval(remainingSec)}` : 'Paused'}
+                          </span>
+                        )}
+                      </div>
+
+                      {preset.description && (
+                        <p className="text-xs text-[#94A3B8] mt-1">{preset.description}</p>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1.5 mt-2.5 text-[11px] text-[#64748B]">
+                        {comboColors.length > 0 && (
+                          <div className="flex items-center gap-1 mr-1.5">
+                            {comboColors.map((hex) => (
+                              <span
+                                key={hex}
+                                className="w-3 h-3 rounded-xs border border-white/15"
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </div>
+                        )}
+
+                        {referencedIds.map((refId, idx) => {
+                          const refPreset = presetById.get(refId);
+                          const resolvedIdx = resolvedSteps.findIndex((p) => p.id === refId);
+                          const isCurrentStep =
+                            isActive &&
+                            resolvedIdx !== -1 &&
+                            resolvedSteps[activeResolvedIdx]?.id === refId &&
+                            idx ===
+                              referencedIds.findIndex(
+                                (id, i) => id === refId && i >= activeResolvedIdx
+                              );
+
+                          return (
+                            <React.Fragment key={`${refId}-${idx}`}>
+                              {idx > 0 && <span className="text-[#475569]">→</span>}
+                              {refPreset ? (
+                                isActive && resolvedIdx !== -1 ? (
+                                  <button
+                                    type="button"
+                                    onClick={() => onSelectComboStep(resolvedIdx)}
+                                    className={`transition-colors cursor-pointer ${
+                                      isCurrentStep
+                                        ? 'text-amber-300 font-semibold underline decoration-amber-500/60 underline-offset-2'
+                                        : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                                    }`}
+                                    title={`Jump to "${refPreset.name}"`}
+                                  >
+                                    {refPreset.name}
+                                  </button>
+                                ) : (
+                                  <span className="text-[#94A3B8]">{refPreset.name}</span>
+                                )
+                              ) : (
+                                <span className="text-rose-400/80 italic">Missing preset</span>
+                              )}
+                            </React.Fragment>
+                          );
+                        })}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0">
+                      {isActive && resolvedSteps.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={onSkipComboNext}
+                          className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-md bg-[#0D1017] hover:bg-[#1B2231] text-[#CBD5E1] border border-[#232936] transition-colors cursor-pointer"
+                          title="Advance to next preset in combo now"
+                        >
+                          <SkipForward className="w-3.5 h-3.5" />
+                          <span>Next</span>
+                        </button>
+                      )}
+
+                      <button
+                        type="button"
+                        onClick={() => handleStartEditCombo(preset)}
+                        className="p-2 rounded-md text-[#64748B] hover:text-amber-400 hover:bg-amber-500/10 transition-colors cursor-pointer"
+                        title="Edit combo presets & interval"
+                      >
+                        <Pencil className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (editingComboId === preset.id) resetComboForm();
+                          onDeleteCustomPreset(preset.id);
+                        }}
+                        className="p-2 rounded-md text-[#64748B] hover:text-rose-400 hover:bg-rose-500/10 transition-colors cursor-pointer"
+                        title="Delete preset combo"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() => onApplyPreset(preset)}
+                        disabled={resolvedSteps.length < 2}
+                        className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed ${
+                          isActive
+                            ? 'bg-amber-500/15 text-amber-300 border border-amber-500/40'
+                            : 'bg-[#1D2434] hover:bg-[#263044] text-[#F1F5F9] border border-[#2B3447]'
+                        }`}
+                      >
+                        {isActive ? 'Rotating' : 'Load Combo'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              }
+
+              const uniqueColors = getPresetSwatches(preset);
 
               return (
                 <div
@@ -247,64 +652,404 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
         )}
       </section>
 
-      {/* Save / Export / Import Sidebar (4 cols) */}
+      {/* Save Scene / Create Combo + Backup Sidebar (4 cols) */}
       <aside className="lg:col-span-4 flex flex-col gap-6">
-        <form
-          onSubmit={handleSave}
-          className="border border-[#202634] bg-[#11151E] rounded-lg p-5 space-y-4"
-        >
-          <div>
-            <h3 className="text-sm font-semibold text-[#F8FAFC]">Save Current Scene</h3>
-            <p className="text-xs text-[#64748B] mt-0.5">
-              Persists your active layers, blend modes, and slider values on the server so presets are globally available across all browsers and devices.
-            </p>
+        <div className="border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
+          {/* Sidebar Mode Switcher */}
+          <div className="grid grid-cols-2 p-1.5 bg-[#0D1017] border-b border-[#1D222E] gap-1">
+            <button
+              type="button"
+              onClick={() => setSidebarMode('scene')}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded transition-colors cursor-pointer ${
+                sidebarMode === 'scene'
+                  ? 'bg-[#1D2434] text-amber-400'
+                  : 'text-[#64748B] hover:text-[#CBD5E1]'
+              }`}
+            >
+              <Layers className="w-3.5 h-3.5" />
+              <span>Save Scene</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSidebarMode('combo')}
+              className={`inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded transition-colors cursor-pointer ${
+                sidebarMode === 'combo'
+                  ? 'bg-[#1D2434] text-amber-400'
+                  : 'text-[#64748B] hover:text-[#CBD5E1]'
+              }`}
+            >
+              <Repeat className="w-3.5 h-3.5" />
+              <span>{editingComboId ? 'Edit Combo' : 'Create Combo'}</span>
+            </button>
           </div>
 
-          <div className="space-y-3">
-            <div>
-              <label htmlFor="preset-name" className="block text-xs font-medium text-[#94A3B8] mb-1.5">
-                Scene Name
-              </label>
-              <input
-                id="preset-name"
-                type="text"
-                required
-                placeholder="e.g. Warm Porch Starlight"
-                value={newName}
-                onChange={(e) => setNewName(e.target.value)}
-                className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
-              />
-            </div>
+          {sidebarMode === 'scene' ? (
+            <form onSubmit={handleSaveScene} className="p-5 space-y-4">
+              <div>
+                <h3 className="text-sm font-semibold text-[#F8FAFC]">Save Current Scene</h3>
+                <p className="text-xs text-[#64748B] mt-0.5">
+                  Persists your active layers, blend modes, and slider values on the server across all devices.
+                </p>
+              </div>
 
-            <div>
-              <label htmlFor="preset-desc" className="block text-xs font-medium text-[#94A3B8] mb-1.5">
-                Notes (optional)
-              </label>
-              <input
-                id="preset-desc"
-                type="text"
-                placeholder="e.g. Subtle amber eaves with slow white twinkles"
-                value={newDesc}
-                onChange={(e) => setNewDesc(e.target.value)}
-                className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
-              />
-            </div>
-          </div>
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="preset-name"
+                    className="block text-xs font-medium text-[#94A3B8] mb-1.5"
+                  >
+                    Scene Name
+                  </label>
+                  <input
+                    id="preset-name"
+                    type="text"
+                    required
+                    placeholder="e.g. Warm Porch Starlight"
+                    value={newName}
+                    onChange={(e) => setNewName(e.target.value)}
+                    className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
+                  />
+                </div>
 
-          <button
-            type="submit"
-            className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer"
-          >
-            {savedNotice ? <Check className="w-4 h-4" /> : <BookmarkPlus className="w-4 h-4" />}
-            <span>{savedNotice ? 'Saved to Custom Presets' : 'Save Preset'}</span>
-          </button>
-        </form>
+                <div>
+                  <label
+                    htmlFor="preset-desc"
+                    className="block text-xs font-medium text-[#94A3B8] mb-1.5"
+                  >
+                    Notes (optional)
+                  </label>
+                  <input
+                    id="preset-desc"
+                    type="text"
+                    placeholder="e.g. Subtle amber eaves with slow white twinkles"
+                    value={newDesc}
+                    onChange={(e) => setNewDesc(e.target.value)}
+                    className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
+                  />
+                </div>
+              </div>
+
+              <button
+                type="submit"
+                className="w-full inline-flex items-center justify-center gap-2 px-4 py-2 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer"
+              >
+                {savedNotice ? <Check className="w-4 h-4" /> : <BookmarkPlus className="w-4 h-4" />}
+                <span>{savedNotice ? 'Saved to Custom Presets' : 'Save Preset'}</span>
+              </button>
+            </form>
+          ) : (
+            <div className="p-5 space-y-4">
+              <div className="flex items-start justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-semibold text-[#F8FAFC]">
+                    {editingComboId ? 'Edit Preset Combo' : 'Create Preset Combo'}
+                  </h3>
+                  <p className="text-xs text-[#64748B] mt-0.5">
+                    Pick multiple presets and a rotation interval. Selecting this combo automatically cycles through them.
+                  </p>
+                </div>
+                {editingComboId && (
+                  <button
+                    type="button"
+                    onClick={resetComboForm}
+                    className="p-1 text-[#64748B] hover:text-[#CBD5E1] cursor-pointer"
+                    title="Cancel editing"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-3">
+                <div>
+                  <label
+                    htmlFor="combo-name"
+                    className="block text-xs font-medium text-[#94A3B8] mb-1.5"
+                  >
+                    Combo Name
+                  </label>
+                  <input
+                    id="combo-name"
+                    type="text"
+                    placeholder="e.g. Holiday Rotation"
+                    value={comboName}
+                    onChange={(e) => setComboName(e.target.value)}
+                    className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
+                  />
+                </div>
+
+                <div>
+                  <label
+                    htmlFor="combo-desc"
+                    className="block text-xs font-medium text-[#94A3B8] mb-1.5"
+                  >
+                    Notes (optional)
+                  </label>
+                  <input
+                    id="combo-desc"
+                    type="text"
+                    placeholder="e.g. Cycles festive scenes every 2 minutes"
+                    value={comboDesc}
+                    onChange={(e) => setComboDesc(e.target.value)}
+                    className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] placeholder:text-[#475569] focus:outline-none"
+                  />
+                </div>
+
+                {/* Interval + Order Controls */}
+                <div className="space-y-2">
+                  <div className="flex items-center justify-between">
+                    <label
+                      htmlFor="combo-interval"
+                      className="text-xs font-medium text-[#94A3B8]"
+                    >
+                      Switch Interval
+                    </label>
+                    <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                      Every {formatInterval(computedIntervalSec)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-2">
+                    <input
+                      id="combo-interval"
+                      type="number"
+                      min={intervalUnit === 'sec' ? 5 : 1}
+                      max={intervalUnit === 'sec' ? 3600 : 1440}
+                      value={intervalValue}
+                      onChange={(e) =>
+                        setIntervalValue(Math.max(1, Number(e.target.value) || 1))
+                      }
+                      className="w-24 bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-1.5 text-sm font-mono tabular-nums text-[#F8FAFC] focus:outline-none"
+                    />
+                    <div className="grid grid-cols-2 p-0.5 bg-[#0A0C10] border border-[#232936] rounded-md flex-1">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (intervalUnit === 'min') {
+                            setIntervalValue(Math.max(5, Math.round(intervalValue * 60)));
+                            setIntervalUnit('sec');
+                          }
+                        }}
+                        className={`py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                          intervalUnit === 'sec'
+                            ? 'bg-[#1D2434] text-amber-400'
+                            : 'text-[#64748B] hover:text-[#CBD5E1]'
+                        }`}
+                      >
+                        Seconds
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (intervalUnit === 'sec') {
+                            setIntervalValue(Math.max(1, Math.round(intervalValue / 60)));
+                            setIntervalUnit('min');
+                          }
+                        }}
+                        className={`py-1 text-xs font-medium rounded transition-colors cursor-pointer ${
+                          intervalUnit === 'min'
+                            ? 'bg-[#1D2434] text-amber-400'
+                            : 'text-[#64748B] hover:text-[#CBD5E1]'
+                        }`}
+                      >
+                        Minutes
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 pt-0.5">
+                    <div className="flex items-center gap-1">
+                      {INTERVAL_QUICK_PICKS.map((pick) => {
+                        const active = computedIntervalSec === pick.seconds;
+                        return (
+                          <button
+                            key={pick.label}
+                            type="button"
+                            onClick={() => handleApplyQuickInterval(pick.seconds)}
+                            className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded border transition-colors cursor-pointer ${
+                              active
+                                ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                                : 'bg-[#0A0C10] border-[#202634] text-[#94A3B8] hover:text-[#F8FAFC]'
+                            }`}
+                          >
+                            {pick.label}
+                          </button>
+                        );
+                      })}
+                    </div>
+
+                    <button
+                      type="button"
+                      onClick={() => setComboShuffle((s) => !s)}
+                      className={`inline-flex items-center gap-1 px-2 py-1 text-[11px] font-medium rounded border transition-colors whitespace-nowrap cursor-pointer ${
+                        comboShuffle
+                          ? 'bg-amber-500/15 border-amber-500/40 text-amber-300'
+                          : 'bg-[#0A0C10] border-[#202634] text-[#94A3B8] hover:text-[#F8FAFC]'
+                      }`}
+                      title="Toggle between sequential order and random shuffle"
+                    >
+                      <Shuffle className="w-3 h-3" />
+                      <span>{comboShuffle ? 'Shuffle' : 'In Order'}</span>
+                    </button>
+                  </div>
+                </div>
+
+                {/* Ordered Rotation Sequence */}
+                <div className="space-y-1.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-medium text-[#94A3B8]">
+                      Rotation Sequence
+                    </span>
+                    <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                      {comboPresetIds.length} selected (min 2)
+                    </span>
+                  </div>
+
+                  {comboPresetIds.length === 0 ? (
+                    <div className="px-3 py-2.5 rounded-md bg-[#0A0C10] border border-dashed border-[#232936] text-xs text-[#64748B]">
+                      Check at least 2 presets below to build your rotation.
+                    </div>
+                  ) : (
+                    <div className="rounded-md bg-[#0A0C10] border border-[#202634] divide-y divide-[#171C27] max-h-40 overflow-y-auto">
+                      {comboPresetIds.map((id, idx) => {
+                        const match = presetById.get(id);
+                        return (
+                          <div
+                            key={`${id}-${idx}`}
+                            className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs"
+                          >
+                            <div className="flex items-center gap-2 min-w-0">
+                              <span className="font-mono tabular-nums text-[11px] text-[#64748B] w-4">
+                                {idx + 1}.
+                              </span>
+                              <span className="text-[#E2E8F0] truncate">
+                                {match ? match.name : 'Missing preset'}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-0.5 shrink-0">
+                              <button
+                                type="button"
+                                disabled={idx === 0}
+                                onClick={() => handleMoveComboItem(idx, 'up')}
+                                className="p-1 text-[#64748B] hover:text-[#F8FAFC] disabled:opacity-25 cursor-pointer"
+                                title="Move earlier"
+                              >
+                                <ArrowUp className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                disabled={idx === comboPresetIds.length - 1}
+                                onClick={() => handleMoveComboItem(idx, 'down')}
+                                className="p-1 text-[#64748B] hover:text-[#F8FAFC] disabled:opacity-25 cursor-pointer"
+                                title="Move later"
+                              >
+                                <ArrowDown className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveComboItem(idx)}
+                                className="p-1 text-[#64748B] hover:text-rose-400 cursor-pointer"
+                                title="Remove from combo"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+
+                {/* Preset Checklist Picker */}
+                <div className="space-y-1.5">
+                  <span className="block text-xs font-medium text-[#94A3B8]">
+                    Select Presets
+                  </span>
+                  <div className="rounded-md bg-[#0A0C10] border border-[#202634] divide-y divide-[#171C27] max-h-52 overflow-y-auto">
+                    {selectablePresets.map((preset) => {
+                      const selected = comboPresetIds.includes(preset.id);
+                      const swatches = getPresetSwatches(preset).slice(0, 4);
+                      return (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => handleTogglePresetInCombo(preset.id)}
+                          className={`w-full flex items-center justify-between gap-2.5 px-3 py-2 text-left transition-colors cursor-pointer ${
+                            selected ? 'bg-[#171E2E]' : 'hover:bg-[#131722]'
+                          }`}
+                        >
+                          <div className="flex items-center gap-2.5 min-w-0">
+                            <span
+                              className={`w-4 h-4 rounded-xs border flex items-center justify-center shrink-0 ${
+                                selected
+                                  ? 'bg-amber-500 border-amber-400 text-[#0A0C10]'
+                                  : 'border-[#334155] bg-[#0D1017]'
+                              }`}
+                            >
+                              {selected && <Check className="w-3 h-3 stroke-[3]" />}
+                            </span>
+                            <div className="min-w-0">
+                              <div className="text-xs font-medium text-[#F1F5F9] truncate">
+                                {preset.name}
+                              </div>
+                              <div className="text-[11px] text-[#64748B]">
+                                {preset.category}
+                              </div>
+                            </div>
+                          </div>
+                          <div className="flex items-center gap-1 shrink-0">
+                            {swatches.map((hex) => (
+                              <span
+                                key={hex}
+                                className="w-2.5 h-2.5 rounded-xs border border-white/15"
+                                style={{ backgroundColor: hex }}
+                              />
+                            ))}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              </div>
+
+              {comboSavedNotice && (
+                <p className="text-xs text-amber-400 flex items-center gap-1.5">
+                  <Check className="w-3.5 h-3.5" />
+                  <span>{comboSavedNotice}</span>
+                </p>
+              )}
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!comboName.trim() || comboPresetIds.length < 2}
+                  onClick={() => handleSubmitCombo(false)}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#F1F5F9] border border-[#2A3346] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <BookmarkPlus className="w-3.5 h-3.5" />
+                  <span>{editingComboId ? 'Update Combo' : 'Save Combo'}</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={!comboName.trim() || comboPresetIds.length < 2}
+                  onClick={() => handleSubmitCombo(true)}
+                  className="flex-1 inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  <Repeat className="w-3.5 h-3.5" />
+                  <span>{editingComboId ? 'Update & Load' : 'Save & Load'}</span>
+                </button>
+              </div>
+            </div>
+          )}
+        </div>
 
         <div className="border border-[#202634] bg-[#11151E] rounded-lg p-5 space-y-3.5">
           <div>
             <h3 className="text-sm font-semibold text-[#F8FAFC]">Backup & Share JSON</h3>
             <p className="text-xs text-[#64748B] mt-0.5">
-              Export your layered scene definition or import a saved JSON file.
+              Export your layered scene or combo definition, or import a saved JSON file.
             </p>
           </div>
 

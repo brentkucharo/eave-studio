@@ -74,10 +74,14 @@ export interface EffectLayer {
 export interface ScenePreset {
   id: string;
   name: string;
-  category: 'Signature' | 'Architectural' | 'Seasonal' | 'Custom';
+  category: 'Signature' | 'Architectural' | 'Seasonal' | 'Custom' | 'Combo';
   description: string;
   layers: EffectLayer[];
   masterBrightness: number;
+  // Optional Preset Combo rotation fields (rotates through referenced presets at comboIntervalSec)
+  comboPresetIds?: string[];
+  comboIntervalSec?: number;
+  comboShuffle?: boolean;
 }
 
 export interface HardwareKit {
