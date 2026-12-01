@@ -197,3 +197,24 @@ export interface ScheduleConfig {
   rules: ScheduleRule[];
 }
 
+export type ActivityLogSource = 'user' | 'schedule' | 'combo' | 'system';
+
+export type ActivityLogCategory =
+  | 'power'
+  | 'stream'
+  | 'scene'
+  | 'preset'
+  | 'schedule'
+  | 'system'
+  | 'error';
+
+export interface ActivityLogEntry {
+  id: string;
+  timestamp: number;
+  source: ActivityLogSource;
+  category: ActivityLogCategory;
+  action: string;
+  details: string;
+}
+
+

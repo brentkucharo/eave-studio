@@ -586,3 +586,45 @@ export const BUILTIN_PRESETS: ScenePreset[] = [
     ],
   },
 ];
+
+export const BUILTIN_PRESET_IDS = new Set<string>(BUILTIN_PRESETS.map((p) => p.id));
+
+export function getBuiltinPresetById(id: string): ScenePreset | undefined {
+  return BUILTIN_PRESETS.find((p) => p.id === id);
+}
+
+/**
+ * Merges persisted custom presets and built-in preset overrides with stock BUILTIN_PRESETS.
+ * Any saved preset sharing a built-in preset ID replaces the stock preset in-place while
+ * preserving its original built-in category and ordering.
+ */
+export function mergePresetsWithBuiltins(
+  builtins: ScenePreset[],
+  savedPresets: ScenePreset[]
+): ScenePreset[] {
+  const overrideById = new Map<string, ScenePreset>();
+  const extraPresets: ScenePreset[] = [];
+
+  for (const preset of savedPresets) {
+    if (!preset || typeof preset.id !== 'string') continue;
+    if (BUILTIN_PRESET_IDS.has(preset.id)) {
+      overrideById.set(preset.id, preset);
+    } else {
+      extraPresets.push(preset);
+    }
+  }
+
+  const mergedBuiltins = builtins.map((builtin) => {
+    const override = overrideById.get(builtin.id);
+    if (!override) return builtin;
+    return {
+      ...builtin,
+      ...override,
+      id: builtin.id,
+      category: builtin.category,
+    };
+  });
+
+  return [...mergedBuiltins, ...extraPresets];
+}
+

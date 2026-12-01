@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Radio, Repeat, SkipForward } from 'lucide-react';
+import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
 import { LayerStackPanel } from './components/LayerStackPanel';
@@ -21,7 +22,14 @@ import {
   resampleLedArray,
   wrapRazerCommand,
 } from './engine/goveeProtocol';
-import { BUILTIN_PRESETS, DEFAULT_COLOR_PALETTE, HARDWARE_KITS } from './engine/presets';
+import {
+  BUILTIN_PRESET_IDS,
+  BUILTIN_PRESETS,
+  DEFAULT_COLOR_PALETTE,
+  getBuiltinPresetById,
+  HARDWARE_KITS,
+  mergePresetsWithBuiltins,
+} from './engine/presets';
 import { resolveRuleTimeForDate } from './engine/solarCalc';
 import type {
   ColorSwatch,
@@ -38,7 +46,7 @@ import type {
   ScheduleRule,
 } from './types/lighting';
 
-type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'protocol';
+type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
 const STORAGE_CUSTOM_PRESETS_KEY = 'eave-studio:custom-presets:v1';
@@ -222,7 +230,12 @@ export default function App() {
   const [colorPalette, setColorPalette] = useState<ColorSwatch[]>(loadSavedPalette);
 
   const allPresets = useMemo(
-    () => [...BUILTIN_PRESETS, ...customPresets],
+    () => mergePresetsWithBuiltins(BUILTIN_PRESETS, customPresets),
+    [customPresets]
+  );
+
+  const overriddenBuiltinIds = useMemo(
+    () => new Set(customPresets.filter((p) => BUILTIN_PRESET_IDS.has(p.id)).map((p) => p.id)),
     [customPresets]
   );
 
@@ -250,6 +263,9 @@ export default function App() {
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
   const [lastExecutedNote, setLastExecutedNote] = useState<string | null>(null);
   const [serverHydrated, setServerHydrated] = useState(false);
+  const [isRecallingLive, setIsRecallingLive] = useState(false);
+  const [recallNonce, setRecallNonce] = useState(0);
+  const skipNextLiveSyncRef = useRef(false);
   const triggeredBrowserKeysRef = useRef<Set<string>>(new Set());
 
   // Hardware & LAN output state
@@ -436,6 +452,9 @@ export default function App() {
             ) {
               setActivePresetId(data.state.activePresetId);
             }
+            if (typeof data.comboStepIndex === 'number') {
+              setComboStepIndex(data.comboStepIndex);
+            }
             if (Array.isArray(data.state.colorPalette)) {
               setColorPalette(data.state.colorPalette);
             }
@@ -559,6 +578,10 @@ export default function App() {
 
   // Debounced sync of live scene state (layers, brightness, active preset/combo) ONLY when Live Sync is enabled (!isDraftMode)
   useEffect(() => {
+    if (skipNextLiveSyncRef.current) {
+      skipNextLiveSyncRef.current = false;
+      return;
+    }
     if (!serverHydrated || isDraftMode) return;
     const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 350;
     const timer = window.setTimeout(() => {
@@ -592,6 +615,7 @@ export default function App() {
     isStreaming,
     isCloudHosted,
     bridgeConnected,
+    recallNonce,
   ]);
 
   // 60fps simulation engine loop
@@ -1095,47 +1119,152 @@ export default function App() {
 
   const handleSaveActivePresetChanges = useCallback(() => {
     if (!activePresetId) return;
-    const all = [...BUILTIN_PRESETS, ...customPresets];
-    const existing = all.find((p) => p.id === activePresetId);
+    const existing = allPresets.find((p) => p.id === activePresetId);
     // If a combo preset is active, save edits to the currently playing sub-preset (never clobber comboPresetIds)
     const targetPreset =
       existing && isComboPreset(existing) ? activeComboSubPreset : existing;
     if (!targetPreset) return;
 
-    if (targetPreset.id.startsWith('custom-')) {
-      const updated: ScenePreset = {
-        ...targetPreset,
-        masterBrightness,
-        layers: cloneLayers(layers),
-      };
-      setCustomPresets((prev) => prev.map((p) => (p.id === targetPreset.id ? updated : p)));
-      fetch('/api/presets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preset: updated }),
-      }).catch(() => {});
-      setLastExecutedNote(`Saved changes to custom preset "${updated.name}".`);
-    } else {
-      const newCustom: ScenePreset = {
-        id: `custom-${Date.now()}`,
-        name: `${targetPreset.name} (Custom)`,
-        category: 'Custom',
-        description: `Modified copy of ${targetPreset.name}`,
-        masterBrightness,
-        layers: cloneLayers(layers),
-      };
-      setCustomPresets((prev) => [newCustom, ...prev]);
-      if (!existing || !isComboPreset(existing)) {
-        setActivePresetId(newCustom.id);
+    const isBuiltin = BUILTIN_PRESET_IDS.has(targetPreset.id);
+    const updated: ScenePreset = {
+      ...targetPreset,
+      masterBrightness,
+      layers: cloneLayers(layers),
+    };
+
+    setCustomPresets((prev) => {
+      const exists = prev.some((p) => p.id === updated.id);
+      return exists
+        ? prev.map((p) => (p.id === updated.id ? updated : p))
+        : [updated, ...prev];
+    });
+
+    fetch('/api/presets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ preset: updated }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok && Array.isArray(data.customPresets)) {
+          setCustomPresets(data.customPresets);
+        }
+      })
+      .catch(() => {});
+
+    setLastExecutedNote(
+      isBuiltin
+        ? `Saved changes to built-in preset "${updated.name}" (persisted across container updates).`
+        : `Saved changes to preset "${updated.name}".`
+    );
+  }, [activePresetId, activeComboSubPreset, allPresets, masterBrightness, layers]);
+
+  const handleResetBuiltinPreset = useCallback(
+    (id: string) => {
+      const stock = getBuiltinPresetById(id);
+      if (!stock) return;
+
+      setCustomPresets((prev) => prev.filter((p) => p.id !== id));
+
+      if (activePresetId === id) {
+        const freshLayers = cloneLayers(stock.layers);
+        setLayers(freshLayers);
+        setMasterBrightness(stock.masterBrightness);
+        setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+        engineRef.current.reset();
       }
-      fetch('/api/presets', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ preset: newCustom }),
-      }).catch(() => {});
-      setLastExecutedNote(`Saved changes as new custom preset "${newCustom.name}".`);
+
+      fetch(`/api/presets/${encodeURIComponent(id)}`, {
+        method: 'DELETE',
+      })
+        .then((r) => r.json())
+        .then((data) => {
+          if (data?.ok && Array.isArray(data.customPresets)) {
+            setCustomPresets(data.customPresets);
+          }
+        })
+        .catch(() => {});
+
+      setLastExecutedNote(`Reset built-in preset "${stock.name}" back to factory defaults.`);
+    },
+    [activePresetId]
+  );
+
+  const handleRecallLive = useCallback(async (enterLiveSync = true) => {
+    setIsRecallingLive(true);
+    setLastError(null);
+    try {
+      const res = await fetch('/api/schedule/state');
+      const data = await res.json();
+      if (!res.ok || !data?.ok || !data.state) {
+        throw new Error(data?.error || 'Could not load active state from lighting backend.');
+      }
+
+      // Suppress the live-sync effect on this hydration commit so recalling NEVER pushes over active lights
+      skipNextLiveSyncRef.current = true;
+      setRecallNonce((n) => n + 1);
+
+      if (Array.isArray(data.state.customPresets)) {
+        setCustomPresets(data.state.customPresets);
+      }
+      if (Array.isArray(data.state.layers) && data.state.layers.length > 0) {
+        const hydratedLayers = cloneLayers(data.state.layers);
+        setLayers(hydratedLayers);
+        setSelectedLayerId(hydratedLayers[hydratedLayers.length - 1]?.id || '');
+      }
+      if (typeof data.state.masterBrightness === 'number') {
+        setMasterBrightness(data.state.masterBrightness);
+      }
+      if (
+        typeof data.state.activePresetId === 'string' ||
+        data.state.activePresetId === null
+      ) {
+        setActivePresetId(data.state.activePresetId);
+      }
+      if (typeof data.comboStepIndex === 'number') {
+        setComboStepIndex(data.comboStepIndex);
+      }
+      setComboLastSwitchAt(Date.now());
+      engineRef.current.reset();
+
+      if (!data.isCloudHosted) {
+        setIsStreaming(Boolean(data.isStreaming));
+        setHeadlessStreaming(Boolean(data.headlessStreaming));
+        if (typeof data.framesSent === 'number') {
+          setFramesSent(data.framesSent);
+        }
+      }
+      setServerSyncedAt(data.state.updatedAt || Date.now());
+
+      if (enterLiveSync) {
+        setIsDraftMode(false);
+      }
+
+      const sceneLabel =
+        typeof data.activePresetName === 'string' && data.activePresetName
+          ? data.activePresetName
+          : 'Current Scene';
+      setLastExecutedNote(
+        `Recalled active backend scene "${sceneLabel}"${data.isStreaming ? ' (live stream active)' : ' (stream idle)'} without pushing to lights.`
+      );
+    } catch (err) {
+      setLastError(err instanceof Error ? err.message : 'Failed to recall active backend scene');
+    } finally {
+      setIsRecallingLive(false);
     }
-  }, [activePresetId, activeComboSubPreset, customPresets, masterBrightness, layers]);
+  }, []);
+
+  const handleToggleDraftMode = useCallback(
+    (nextDraft: boolean) => {
+      if (!nextDraft && !isCloudHosted && !bridgeConnectedRef.current) {
+        // Entering Live Sync recalls what is currently active on the backend rather than overwriting lights with a draft
+        void handleRecallLive(true);
+        return;
+      }
+      setIsDraftMode(nextDraft);
+    },
+    [handleRecallLive, isCloudHosted]
+  );
 
   const handleGoLive = useCallback(async () => {
     const dev = deviceRef.current;
@@ -1161,6 +1290,7 @@ export default function App() {
               activePresetId,
               comboStepIndex,
               resetEngine: true,
+              reason: 'go_live',
             }),
           });
           const data = await res.json().catch(() => ({}));
@@ -1179,7 +1309,7 @@ export default function App() {
               masterBrightness: brightnessRef.current,
               activePresetId,
               comboStepIndex,
-              label: 'Live Studio Stream',
+              label: 'Push Live',
             }),
           });
           const data = await res.json().catch(() => ({}));
@@ -1658,6 +1788,7 @@ export default function App() {
                 { id: 'presets', label: 'Presets' },
                 { id: 'schedule', label: 'Schedule' },
                 { id: 'lan', label: 'LAN Output' },
+                { id: 'logs', label: 'Logs' },
                 { id: 'protocol', label: 'Protocol' },
               ] as const
             ).map((item) => {
@@ -1757,8 +1888,12 @@ export default function App() {
           activeLayerCount={layers.filter((l) => l.enabled).length}
           isStreaming={isStreaming}
           isDraftMode={isDraftMode}
-          onToggleDraftMode={setIsDraftMode}
+          onToggleDraftMode={handleToggleDraftMode}
           onGoLive={handleGoLive}
+          onRecallLive={() => {
+            void handleRecallLive(true);
+          }}
+          isRecallingLive={isRecallingLive}
         />
 
         {/* Workspace Tab Views */}
@@ -1804,12 +1939,14 @@ export default function App() {
             activeComboStepIndex={comboStepIndex}
             comboLastSwitchAt={comboLastSwitchAt}
             isPlaying={isPlaying}
+            overriddenBuiltinIds={overriddenBuiltinIds}
             onApplyPreset={handleApplyPreset}
             onSelectComboStep={handleSelectComboStep}
             onSkipComboNext={handleSkipComboNext}
             onSaveCustomPreset={handleSaveCustomPreset}
             onSaveComboPreset={handleSaveComboPreset}
             onDeleteCustomPreset={handleDeleteCustomPreset}
+            onResetBuiltinPreset={handleResetBuiltinPreset}
             onImportPreset={handleImportPreset}
             onExportCurrentScene={handleExportCurrentScene}
           />
@@ -1855,6 +1992,15 @@ export default function App() {
             bridgeError={bridgeError}
             isCheckingBridge={isCheckingBridge}
             onCheckLocalBridge={() => checkLocalBridge(false)}
+          />
+        )}
+
+        {activeTab === 'logs' && (
+          <ActivityLogPanel
+            onRecallLive={() => {
+              void handleRecallLive(true);
+            }}
+            isRecallingLive={isRecallingLive}
           />
         )}
 

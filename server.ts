@@ -18,9 +18,18 @@ import {
   resampleLedArray,
   wrapRazerCommand,
 } from './src/engine/goveeProtocol.ts';
-import { BUILTIN_PRESETS, DEFAULT_COLOR_PALETTE } from './src/engine/presets.ts';
+import {
+  BUILTIN_PRESET_IDS,
+  BUILTIN_PRESETS,
+  DEFAULT_COLOR_PALETTE,
+  getBuiltinPresetById,
+  mergePresetsWithBuiltins,
+} from './src/engine/presets.ts';
 import { resolveRuleTimeForDate } from './src/engine/solarCalc.ts';
 import type {
+  ActivityLogCategory,
+  ActivityLogEntry,
+  ActivityLogSource,
   ColorSwatch,
   DeviceConfig,
   DiscoveredDevice,
@@ -61,8 +70,52 @@ interface PersistedServerState {
   activePresetId: string | null;
   customPresets: ScenePreset[];
   colorPalette: ColorSwatch[];
+  activityLogs: ActivityLogEntry[];
   isStreaming: boolean;
   updatedAt: number;
+}
+
+const MAX_ACTIVITY_LOGS = 500;
+const VALID_LOG_SOURCES = new Set<ActivityLogSource>(['user', 'schedule', 'combo', 'system']);
+const VALID_LOG_CATEGORIES = new Set<ActivityLogCategory>([
+  'power',
+  'stream',
+  'scene',
+  'preset',
+  'schedule',
+  'system',
+  'error',
+]);
+
+function sanitizeActivityLogs(raw: unknown): ActivityLogEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const result: ActivityLogEntry[] = [];
+  for (let i = 0; i < raw.length && result.length < MAX_ACTIVITY_LOGS; i++) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object') continue;
+    const obj = item as Record<string, unknown>;
+    const source = VALID_LOG_SOURCES.has(obj.source as ActivityLogSource)
+      ? (obj.source as ActivityLogSource)
+      : 'system';
+    const category = VALID_LOG_CATEGORIES.has(obj.category as ActivityLogCategory)
+      ? (obj.category as ActivityLogCategory)
+      : 'system';
+    const action =
+      typeof obj.action === 'string' && obj.action.trim()
+        ? obj.action.trim().slice(0, 80)
+        : 'Event';
+    const details = typeof obj.details === 'string' ? obj.details.slice(0, 320) : '';
+    const timestamp =
+      typeof obj.timestamp === 'number' && Number.isFinite(obj.timestamp)
+        ? obj.timestamp
+        : Date.now();
+    const id =
+      typeof obj.id === 'string' && obj.id.trim()
+        ? obj.id.trim().slice(0, 64)
+        : `log-${timestamp}-${i}`;
+    result.push({ id, timestamp, source, category, action, details });
+  }
+  return result;
 }
 
 function sanitizeColorPalette(raw: unknown): ColorSwatch[] | null {
@@ -107,6 +160,7 @@ let serverState: PersistedServerState = {
   activePresetId: defaultPreset.id,
   customPresets: [],
   colorPalette: DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw })),
+  activityLogs: [],
   isStreaming: false,
   updatedAt: 0,
 };
@@ -136,6 +190,7 @@ function loadPersistedState(): void {
             : serverState.activePresetId,
         customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
         colorPalette: loadedPalette ?? serverState.colorPalette,
+        activityLogs: sanitizeActivityLogs(parsed.activityLogs),
         isStreaming: Boolean(parsed.isStreaming),
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       };
@@ -156,12 +211,62 @@ function savePersistedState(): void {
   }
 }
 
+let lastUdpErrorLogAt = 0;
+
+function recordActivityLog(
+  source: ActivityLogSource,
+  category: ActivityLogCategory,
+  action: string,
+  details: string,
+  options?: { coalesceMs?: number; persist?: boolean }
+): ActivityLogEntry {
+  const now = Date.now();
+  const coalesceMs = options?.coalesceMs ?? 0;
+  const latest = serverState.activityLogs[0];
+
+  if (
+    coalesceMs > 0 &&
+    latest &&
+    latest.source === source &&
+    latest.category === category &&
+    latest.action === action &&
+    now - latest.timestamp <= coalesceMs
+  ) {
+    latest.timestamp = now;
+    latest.details = details.slice(0, 320);
+    if (options?.persist !== false) {
+      savePersistedState();
+    }
+    return latest;
+  }
+
+  const entry: ActivityLogEntry = {
+    id: `log-${now}-${Math.random().toString(36).slice(2, 7)}`,
+    timestamp: now,
+    source,
+    category,
+    action: action.slice(0, 80),
+    details: details.slice(0, 320),
+  };
+
+  serverState.activityLogs = [entry, ...serverState.activityLogs].slice(0, MAX_ACTIVITY_LOGS);
+  if (options?.persist !== false) {
+    savePersistedState();
+  }
+  return entry;
+}
+
 loadPersistedState();
 
 // Shared UDPv4 socket for low-overhead frame streaming
 const udpClient = dgram.createSocket('udp4');
 udpClient.on('error', (err) => {
   console.error('[Govee UDP] Socket error:', err.message);
+  const now = Date.now();
+  if (now - lastUdpErrorLogAt > 15000) {
+    lastUdpErrorLogAt = now;
+    recordActivityLog('system', 'error', 'UDP Socket Error', err.message);
+  }
 });
 
 function sendUdpPayload(ip: string, payloadJson: string): Promise<number> {
@@ -205,7 +310,13 @@ function isComboPreset(preset: ScenePreset | null | undefined): boolean {
 }
 
 function getAllServerPresets(): ScenePreset[] {
-  return [...BUILTIN_PRESETS, ...serverState.customPresets];
+  return mergePresetsWithBuiltins(BUILTIN_PRESETS, serverState.customPresets);
+}
+
+function resolvePresetName(presetId: string | null | undefined): string {
+  if (!presetId) return 'Custom Scene';
+  const match = getAllServerPresets().find((p) => p.id === presetId);
+  return match ? match.name : presetId;
 }
 
 function resolveServerComboPresets(combo: ScenePreset): ScenePreset[] {
@@ -271,6 +382,12 @@ function syncHeadlessComboStep(now: number, forceInit = false): void {
     headlessEngine.reset();
     console.log(
       `[Combo Rotation] "${activePreset.name}" -> "${target.name}" (${nextIdx + 1}/${resolved.length})`
+    );
+    recordActivityLog(
+      'combo',
+      'scene',
+      'Combo Rotated',
+      `Combo "${activePreset.name}" switched to "${target.name}" (step ${nextIdx + 1}/${resolved.length}, every ${Math.round(intervalMs / 1000)}s)`
     );
   }
 }
@@ -374,7 +491,18 @@ async function startHeadlessSceneStream(
   return true;
 }
 
-// Auto-resume server stream on container boot if it was active when stopped
+// Log server startup & auto-resume stream on container boot if it was active when stopped
+{
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const activeName = resolvePresetName(serverState.activePresetId);
+  recordActivityLog(
+    'system',
+    'system',
+    'Server Started',
+    `Timezone: ${tz} · Active preset: "${activeName}" · Saved streaming: ${serverState.isStreaming ? 'Yes' : 'No'}`
+  );
+}
+
 if (
   !isCloudHosted &&
   serverState.isStreaming &&
@@ -383,6 +511,14 @@ if (
   serverState.layers.length > 0
 ) {
   setTimeout(() => {
+    const activeName = resolvePresetName(serverState.activePresetId);
+    const ip = serverState.device?.ip || 'unknown';
+    recordActivityLog(
+      'system',
+      'stream',
+      'Auto-Resumed Stream',
+      `Resumed "${activeName}" (${serverState.masterBrightness}% brightness) to ${ip} after server restart`
+    );
     startHeadlessSceneStream('Resumed Server Stream', true).catch(() => {});
   }, 800);
 }
@@ -391,6 +527,7 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
   const device = serverState.device;
   if (!device || !isValidPrivateLanIp(device.ip)) return;
 
+  const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   lastScheduleEvent = {
     ruleName: rule.name,
     action: rule.action,
@@ -401,6 +538,12 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
     stopHeadlessStream(true, true);
     await sendUdpPayload(device.ip, buildPowerCommand(false)).catch(() => {});
     console.log(`[Scheduler] Executed "${rule.name}" -> Turned OFF ${device.ip}`);
+    recordActivityLog(
+      'schedule',
+      'power',
+      'Scheduled Turn Off',
+      `Rule "${rule.name}" stopped stream and turned OFF ${device.ip} (${tz})`
+    );
     return;
   }
 
@@ -408,6 +551,12 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
     stopHeadlessStream(true, true);
     await sendUdpPayload(device.ip, buildPowerCommand(true)).catch(() => {});
     console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON ${device.ip}`);
+    recordActivityLog(
+      'schedule',
+      'power',
+      'Scheduled Turn On',
+      `Rule "${rule.name}" turned ON ${device.ip} (${tz})`
+    );
     return;
   }
 
@@ -435,6 +584,13 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
         serverState.masterBrightness = preset.masterBrightness;
       }
     }
+    const presetName = preset ? preset.name : resolvePresetName(serverState.activePresetId);
+    recordActivityLog(
+      'schedule',
+      'schedule',
+      'Scheduled Scene Started',
+      `Rule "${rule.name}" loaded "${presetName}" (${serverState.masterBrightness}%) and started streaming to ${device.ip} (${tz})`
+    );
     await startHeadlessSceneStream(rule.name, true);
   }
 }
@@ -572,6 +728,9 @@ function sanitizeCustomPreset(raw: unknown): ScenePreset | null {
   const p = raw as ScenePreset;
   if (typeof p.id !== 'string' || !p.id.trim() || typeof p.name !== 'string') return null;
 
+  const trimmedId = p.id.trim().slice(0, 64);
+  const builtinMatch = getBuiltinPresetById(trimmedId);
+
   const rawComboIds = Array.isArray(p.comboPresetIds)
     ? p.comboPresetIds
         .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
@@ -579,7 +738,7 @@ function sanitizeCustomPreset(raw: unknown): ScenePreset | null {
         .slice(0, 32)
     : [];
 
-  const isCombo = rawComboIds.length >= 2;
+  const isCombo = !builtinMatch && rawComboIds.length >= 2;
   const validLayers = Array.isArray(p.layers) ? p.layers.slice(0, 16) : [];
 
   if (!isCombo && validLayers.length === 0) {
@@ -587,10 +746,13 @@ function sanitizeCustomPreset(raw: unknown): ScenePreset | null {
   }
 
   const base: ScenePreset = {
-    id: p.id.trim().slice(0, 64),
-    name: p.name.trim().slice(0, 60) || (isCombo ? 'Preset Combo' : 'Custom Preset'),
-    category: isCombo ? 'Combo' : 'Custom',
-    description: typeof p.description === 'string' ? p.description.slice(0, 160) : '',
+    id: trimmedId,
+    name: p.name.trim().slice(0, 60) || (builtinMatch ? builtinMatch.name : isCombo ? 'Preset Combo' : 'Custom Preset'),
+    category: builtinMatch ? builtinMatch.category : isCombo ? 'Combo' : 'Custom',
+    description:
+      typeof p.description === 'string'
+        ? p.description.slice(0, 160)
+        : builtinMatch?.description || '',
     masterBrightness:
       typeof p.masterBrightness === 'number'
         ? Math.max(5, Math.min(100, Math.round(p.masterBrightness)))
@@ -638,13 +800,57 @@ app.get('/api/schedule/state', (_req, res) => {
     isStreaming: Boolean(headlessTimer),
     framesSent: headlessFramesSent,
     headlessActiveRuleName,
+    comboStepIndex: headlessComboStepIndex,
+    activePresetName: resolvePresetName(serverState.activePresetId),
     lastScheduleEvent,
     persisted: serverState.updatedAt > 0,
     state: serverState,
   });
 });
 
+app.get('/api/logs', (_req, res) => {
+  res.json({
+    ok: true,
+    serverTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+    serverTime: new Date().toISOString(),
+    isStreaming: Boolean(headlessTimer),
+    activePresetId: serverState.activePresetId,
+    activePresetName: resolvePresetName(serverState.activePresetId),
+    deviceIp: serverState.device?.ip || null,
+    logs: serverState.activityLogs,
+  });
+});
+
+app.post('/api/logs', (req, res) => {
+  const rawSource = req.body?.source;
+  const rawCategory = req.body?.category;
+  const action =
+    typeof req.body?.action === 'string' && req.body.action.trim()
+      ? req.body.action.trim()
+      : '';
+  if (!action) {
+    res.status(400).json({ error: 'Log action is required.' });
+    return;
+  }
+  const source: ActivityLogSource = VALID_LOG_SOURCES.has(rawSource) ? rawSource : 'user';
+  const category: ActivityLogCategory = VALID_LOG_CATEGORIES.has(rawCategory)
+    ? rawCategory
+    : 'system';
+  const details = typeof req.body?.details === 'string' ? req.body.details : '';
+  const entry = recordActivityLog(source, category, action, details);
+  res.json({ ok: true, entry });
+});
+
+app.delete('/api/logs', (_req, res) => {
+  serverState.activityLogs = [];
+  savePersistedState();
+  res.json({ ok: true, logs: [] });
+});
+
 app.post('/api/schedule/sync', (req, res) => {
+  const prevScheduleEnabled = serverState.schedule?.enabled ?? null;
+  const prevScheduleCount = serverState.schedule?.rules?.length ?? 0;
+
   const schedule = req.body?.schedule
     ? sanitizeScheduleConfig(req.body.schedule)
     : serverState.schedule;
@@ -654,10 +860,10 @@ app.post('/api/schedule/sync', (req, res) => {
   }
 
   const device = sanitizeDeviceConfig(req.body?.device, serverState.device);
-  const nextLayers =
-    Array.isArray(req.body?.layers) && req.body.layers.length > 0
-      ? req.body.layers.slice(0, 16)
-      : serverState.layers;
+  const incomingLayersProvided = Array.isArray(req.body?.layers) && req.body.layers.length > 0;
+  const nextLayers = incomingLayersProvided
+    ? req.body.layers.slice(0, 16)
+    : serverState.layers;
 
   const nextCustomPresets = Array.isArray(req.body?.customPresets)
     ? mergeCustomPresets(serverState.customPresets, req.body.customPresets)
@@ -671,15 +877,17 @@ app.post('/api/schedule/sync', (req, res) => {
       ? req.body.activePresetId
       : serverState.activePresetId;
 
+  const nextMasterBrightness =
+    typeof req.body?.masterBrightness === 'number'
+      ? Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)))
+      : serverState.masterBrightness;
+
   serverState = {
     ...serverState,
     schedule,
     device,
     layers: nextLayers,
-    masterBrightness:
-      typeof req.body?.masterBrightness === 'number'
-        ? Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)))
-        : serverState.masterBrightness,
+    masterBrightness: nextMasterBrightness,
     activePresetId: nextActivePresetId,
     customPresets: nextCustomPresets,
     colorPalette: incomingPalette ?? serverState.colorPalette,
@@ -706,6 +914,53 @@ app.post('/api/schedule/sync', (req, res) => {
     headlessEngine.reset();
   }
 
+  // Record meaningful activity logs without spamming on every slider pixel
+  const syncReason = typeof req.body?.reason === 'string' ? req.body.reason : '';
+  const targetIp = serverState.device?.ip || 'unconfigured';
+  const activeName = resolvePresetName(serverState.activePresetId);
+
+  if (syncReason === 'go_live') {
+    recordActivityLog(
+      'user',
+      'scene',
+      'Pushed Draft Scene Live',
+      `Applied "${activeName}" (${nextLayers.length} layers, ${nextMasterBrightness}% brightness) to live stream (${targetIp})`,
+      { persist: false }
+    );
+  } else if (incomingLayersProvided || nextActivePresetId !== prevActivePresetId) {
+    if (nextActivePresetId !== prevActivePresetId) {
+      recordActivityLog(
+        'user',
+        'scene',
+        'Switched Live Preset',
+        `Loaded "${activeName}" (${nextMasterBrightness}% brightness) while ${headlessTimer ? `streaming to ${targetIp}` : 'idle'}`,
+        { persist: false }
+      );
+    } else if (headlessTimer) {
+      recordActivityLog(
+        'user',
+        'scene',
+        'Updated Live Scene',
+        `Live Sync edited "${activeName}" (${nextLayers.length} layers, ${nextMasterBrightness}% brightness) on ${targetIp}`,
+        { coalesceMs: 3000, persist: false }
+      );
+    }
+  }
+
+  if (
+    req.body?.schedule &&
+    schedule &&
+    (prevScheduleEnabled !== schedule.enabled || prevScheduleCount !== schedule.rules.length)
+  ) {
+    recordActivityLog(
+      'user',
+      'schedule',
+      'Updated Schedule',
+      `Scheduler ${schedule.enabled ? 'enabled' : 'disabled'} (${schedule.rules.length} ${schedule.rules.length === 1 ? 'rule' : 'rules'})`,
+      { coalesceMs: 2000, persist: false }
+    );
+  }
+
   // If server stream is currently active and FPS changed, update interval timing smoothly
   if (headlessTimer && device && device.fps !== headlessFps) {
     attachHeadlessInterval();
@@ -724,7 +979,9 @@ app.post('/api/schedule/sync', (req, res) => {
 });
 
 app.post('/api/schedule/stop-headless', (_req, res) => {
+  const ip = serverState.device?.ip || 'unknown';
   stopHeadlessStream(true, true);
+  recordActivityLog('user', 'stream', 'Stopped Background Stream', `Stopped headless stream to ${ip}`);
   res.json({ ok: true, headlessStreaming: false, isStreaming: false });
 });
 
@@ -760,8 +1017,16 @@ app.post('/api/presets', (req, res) => {
       .json({ error: 'Valid preset with layers array or at least 2 combo preset IDs is required.' });
     return;
   }
+  const isBuiltinOverride = BUILTIN_PRESET_IDS.has(sanitized.id);
   serverState.customPresets = mergeCustomPresets(serverState.customPresets, [sanitized]);
   serverState.updatedAt = Date.now();
+  recordActivityLog(
+    'user',
+    'preset',
+    isBuiltinOverride ? 'Saved Built-In Preset Override' : 'Saved Preset',
+    `"${sanitized.name}" (${sanitized.category}, ${sanitized.masterBrightness}% brightness)`,
+    { persist: false }
+  );
   savePersistedState();
   res.json({
     ok: true,
@@ -771,8 +1036,27 @@ app.post('/api/presets', (req, res) => {
 
 app.delete('/api/presets/:id', (req, res) => {
   const targetId = String(req.params.id || '').trim();
+  const existing = serverState.customPresets.find((p) => p.id === targetId);
+  const builtin = getBuiltinPresetById(targetId);
   serverState.customPresets = serverState.customPresets.filter((p) => p.id !== targetId);
   serverState.updatedAt = Date.now();
+  if (builtin) {
+    recordActivityLog(
+      'user',
+      'preset',
+      'Reset Built-In Preset',
+      `Restored "${builtin.name}" to factory defaults`,
+      { persist: false }
+    );
+  } else if (existing) {
+    recordActivityLog(
+      'user',
+      'preset',
+      'Deleted Preset',
+      `Removed "${existing.name}" (${existing.category})`,
+      { persist: false }
+    );
+  }
   savePersistedState();
   res.json({
     ok: true,
@@ -840,6 +1124,13 @@ app.post('/api/govee/stream/start', async (req, res) => {
     return;
   }
 
+  recordActivityLog(
+    'user',
+    'stream',
+    'Started LAN Stream',
+    `${label} · Preset: "${resolvePresetName(serverState.activePresetId)}" (${serverState.masterBrightness}%) -> ${ip}`
+  );
+
   res.json({
     ok: true,
     ip,
@@ -851,7 +1142,9 @@ app.post('/api/govee/stream/start', async (req, res) => {
 
 // Stop continuous server-side Razer UDP streaming
 app.post('/api/govee/stream/stop', (_req, res) => {
+  const ip = serverState.device?.ip || 'unknown';
   stopHeadlessStream(true, true);
+  recordActivityLog('user', 'stream', 'Stopped LAN Stream', `Stopped continuous stream to ${ip}`);
   res.json({
     ok: true,
     isStreaming: false,
@@ -1025,6 +1318,12 @@ app.post('/api/govee/razer-mode', async (req, res) => {
 
   try {
     const bytesSent = await sendUdpPayload(ip, json);
+    recordActivityLog(
+      'user',
+      'stream',
+      enabled ? 'Enabled Razer Mode' : 'Disabled Razer Mode',
+      `Sent Razer handshake (${enabled ? 'ON' : 'OFF'}) to ${ip}`
+    );
     res.json({
       ok: true,
       ip,
@@ -1034,8 +1333,10 @@ app.post('/api/govee/razer-mode', async (req, res) => {
       hex: bytesToHex(packet),
     });
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'UDP transmission failed';
+    recordActivityLog('system', 'error', 'Razer Command Failed', `${ip}: ${message}`);
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'UDP transmission failed',
+      error: message,
     });
   }
 });
@@ -1051,15 +1352,24 @@ app.post('/api/govee/power', async (req, res) => {
   }
 
   const on = Boolean(req.body?.on);
+  const wasStreaming = Boolean(headlessTimer);
   if (!on) stopHeadlessStream(false);
   const json = buildPowerCommand(on);
 
   try {
     const bytesSent = await sendUdpPayload(ip, json);
+    recordActivityLog(
+      'user',
+      'power',
+      on ? 'Turned Lights On' : 'Turned Lights Off',
+      `Sent Power ${on ? 'ON' : 'OFF'} to ${ip}${!on && wasStreaming ? ' (stopped active stream)' : ''}`
+    );
     res.json({ ok: true, ip, on, bytesSent });
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'UDP transmission failed';
+    recordActivityLog('system', 'error', 'Power Command Failed', `${ip}: ${message}`);
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'UDP transmission failed',
+      error: message,
     });
   }
 });
@@ -1080,13 +1390,23 @@ app.post('/api/govee/brightness', async (req, res) => {
     return;
   }
 
-  const json = buildBrightnessCommand(rawLevel);
+  const level = Math.max(1, Math.min(100, Math.round(rawLevel)));
+  const json = buildBrightnessCommand(level);
   try {
     const bytesSent = await sendUdpPayload(ip, json);
-    res.json({ ok: true, ip, level: Math.max(1, Math.min(100, Math.round(rawLevel))), bytesSent });
+    recordActivityLog(
+      'user',
+      'scene',
+      'Set Hardware Brightness',
+      `Set hardware brightness to ${level}% on ${ip}`,
+      { coalesceMs: 3000 }
+    );
+    res.json({ ok: true, ip, level, bytesSent });
   } catch (err) {
+    const message = err instanceof Error ? err.message : 'UDP transmission failed';
+    recordActivityLog('system', 'error', 'Brightness Command Failed', `${ip}: ${message}`);
     res.status(502).json({
-      error: err instanceof Error ? err.message : 'UDP transmission failed',
+      error: message,
     });
   }
 });

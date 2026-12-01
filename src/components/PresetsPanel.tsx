@@ -8,6 +8,7 @@ import {
   Layers,
   Pencil,
   Repeat,
+  RotateCcw,
   Shuffle,
   SkipForward,
   Trash2,
@@ -23,12 +24,14 @@ interface PresetsPanelProps {
   activeComboStepIndex: number;
   comboLastSwitchAt: number;
   isPlaying: boolean;
+  overriddenBuiltinIds?: Set<string>;
   onApplyPreset: (preset: ScenePreset) => void;
   onSelectComboStep: (stepIndex: number) => void;
   onSkipComboNext: () => void;
   onSaveCustomPreset: (name: string, description: string) => void;
   onSaveComboPreset: (combo: ScenePreset, activateImmediately?: boolean) => void;
   onDeleteCustomPreset: (id: string) => void;
+  onResetBuiltinPreset?: (id: string) => void;
   onImportPreset: (preset: ScenePreset) => void;
   onExportCurrentScene: () => void;
 }
@@ -69,12 +72,14 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   activeComboStepIndex,
   comboLastSwitchAt,
   isPlaying,
+  overriddenBuiltinIds,
   onApplyPreset,
   onSelectComboStep,
   onSkipComboNext,
   onSaveCustomPreset,
   onSaveComboPreset,
   onDeleteCustomPreset,
+  onResetBuiltinPreset,
   onImportPreset,
   onExportCurrentScene,
 }) => {
@@ -582,6 +587,7 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
               }
 
               const uniqueColors = getPresetSwatches(preset);
+              const isOverriddenBuiltin = Boolean(overriddenBuiltinIds?.has(preset.id));
 
               return (
                 <div
@@ -598,6 +604,9 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                       <span className="text-xs text-[#64748B] whitespace-nowrap">
                         {preset.category} · {preset.layers.length}{' '}
                         {preset.layers.length === 1 ? 'layer' : 'layers'}
+                        {isOverriddenBuiltin && (
+                          <span className="text-amber-400"> · Modified</span>
+                        )}
                       </span>
                     </div>
 
@@ -622,6 +631,18 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {isOverriddenBuiltin && onResetBuiltinPreset && (
+                      <button
+                        type="button"
+                        onClick={() => onResetBuiltinPreset(preset.id)}
+                        className="inline-flex items-center gap-1 px-2.5 py-2 text-xs font-medium rounded-md text-[#94A3B8] hover:text-amber-300 hover:bg-amber-500/10 border border-transparent hover:border-amber-500/30 transition-colors whitespace-nowrap cursor-pointer"
+                        title="Reset built-in preset back to factory defaults"
+                      >
+                        <RotateCcw className="w-3.5 h-3.5" />
+                        <span>Reset</span>
+                      </button>
+                    )}
+
                     {preset.category === 'Custom' && (
                       <button
                         type="button"

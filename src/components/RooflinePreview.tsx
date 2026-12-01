@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Moon, Pause, Pin, PinOff, Play, Radio, RotateCcw, Sun, Zap } from 'lucide-react';
+import { Maximize2, Minimize2, Moon, Pause, Pin, PinOff, Play, RefreshCw, RotateCcw, Sun, Zap } from 'lucide-react';
 import type { PreviewMode, RGB } from '../types/lighting';
 
 interface RooflinePreviewProps {
@@ -18,6 +18,8 @@ interface RooflinePreviewProps {
   isDraftMode: boolean;
   onToggleDraftMode: (draft: boolean) => void;
   onGoLive: () => void;
+  onRecallLive: () => void;
+  isRecallingLive?: boolean;
 }
 
 interface LedPoint {
@@ -68,7 +70,8 @@ function computeHouseEavePoints(width: number, height: number, ledCount: number)
 
   const points: LedPoint[] = [];
   const spacingPx = totalLen / Math.max(1, ledCount - 1);
-  const coneHalfWidth = Math.max(11, Math.min(30, spacingPx * 1.15));
+  // Wider beam angle than narrow spotlight so neighboring wedges overlap and mix color
+  const coneHalfWidth = Math.max(17, Math.min(54, spacingPx * 1.7));
 
   for (let i = 0; i < ledCount; i++) {
     const targetDist = ledCount === 1 ? totalLen / 2 : (i / (ledCount - 1)) * totalLen;
@@ -97,6 +100,88 @@ function computeHouseEavePoints(width: number, height: number, ledCount: number)
   }
 
   return points;
+}
+
+function drawFeatheredWedge(
+  ctx: CanvasRenderingContext2D,
+  x: number,
+  y: number,
+  topHalf: number,
+  bottomHalf: number,
+  length: number,
+  r: number,
+  g: number,
+  b: number,
+  topAlpha: number,
+  midAlpha: number,
+  lowAlpha: number
+) {
+  // Subtle outer feathered wedge skirt (keeps clean wedge shape with slightly softened side edges)
+  const featherGrad = ctx.createLinearGradient(x, y, x, y + length);
+  featherGrad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${topAlpha * 0.28})`);
+  featherGrad.addColorStop(0.28, `rgba(${r}, ${g}, ${b}, ${midAlpha * 0.3})`);
+  featherGrad.addColorStop(0.7, `rgba(${r}, ${g}, ${b}, ${lowAlpha * 0.3})`);
+  featherGrad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+  ctx.fillStyle = featherGrad;
+  ctx.beginPath();
+  ctx.moveTo(x - topHalf * 1.45, y);
+  ctx.lineTo(x + topHalf * 1.45, y);
+  ctx.lineTo(x + bottomHalf * 1.14, y + length);
+  ctx.lineTo(x - bottomHalf * 1.14, y + length);
+  ctx.closePath();
+  ctx.fill();
+
+  // Primary downward light wedge
+  const coreGrad = ctx.createLinearGradient(x, y, x, y + length);
+  coreGrad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${topAlpha * 0.82})`);
+  coreGrad.addColorStop(0.28, `rgba(${r}, ${g}, ${b}, ${midAlpha * 0.82})`);
+  coreGrad.addColorStop(0.7, `rgba(${r}, ${g}, ${b}, ${lowAlpha * 0.82})`);
+  coreGrad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+
+  ctx.fillStyle = coreGrad;
+  ctx.beginPath();
+  ctx.moveTo(x - topHalf, y);
+  ctx.lineTo(x + topHalf, y);
+  ctx.lineTo(x + bottomHalf, y + length);
+  ctx.lineTo(x - bottomHalf, y + length);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function traceHouseWallPath(ctx: CanvasRenderingContext2D, w: number, h: number) {
+  const padX = w * 0.08;
+  const usableW = w - padX * 2;
+  const baseLineY = h * 0.54;
+  const groundY = h * 0.87;
+
+  ctx.beginPath();
+  ctx.moveTo(padX, baseLineY + h * 0.04);
+  ctx.lineTo(padX + usableW * 0.14, baseLineY - h * 0.10);
+  ctx.lineTo(padX + usableW * 0.28, baseLineY + h * 0.04);
+  ctx.lineTo(padX + usableW * 0.36, baseLineY + h * 0.04);
+  ctx.lineTo(padX + usableW * 0.56, h * 0.21);
+  ctx.lineTo(padX + usableW * 0.76, baseLineY + h * 0.04);
+  ctx.lineTo(padX + usableW * 1.0, baseLineY + h * 0.04);
+  ctx.lineTo(padX + usableW * 1.0, groundY);
+  ctx.lineTo(padX, groundY);
+  ctx.closePath();
+}
+
+const STORAGE_THROW_KEY = 'eave-studio:preview-throw:v1';
+
+function loadSavedThrow(): number {
+  try {
+    const raw = localStorage.getItem(STORAGE_THROW_KEY);
+    if (!raw) return 125;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(60, Math.min(220, Math.round(parsed)));
+    }
+    return 125;
+  } catch {
+    return 125;
+  }
 }
 
 function drawHouseBackdrop(
@@ -289,11 +374,14 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   isDraftMode,
   onToggleDraftMode,
   onGoLive,
+  onRecallLive,
+  isRecallingLive = false,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ledPointsRef = useRef<LedPoint[]>([]);
   const [ambient, setAmbient] = useState<'night' | 'dusk'>('night');
+  const [beamThrow, setBeamThrow] = useState<number>(loadSavedThrow);
   const [isPinned, setIsPinned] = useState(true);
   const [isCompact, setIsCompact] = useState(false);
   const [hoveredLed, setHoveredLed] = useState<{
@@ -302,6 +390,14 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
     hex: string;
   } | null>(null);
   const hoverIndexRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_THROW_KEY, String(beamThrow));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [beamThrow]);
 
   useEffect(() => {
     let rafId = 0;
@@ -331,13 +427,62 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
       ctx.scale(dpr, dpr);
 
       const colors = colorsRef.current;
+      const throwScale = beamThrow / 100;
 
       if (previewMode === 'house') {
         drawHouseBackdrop(ctx, targetW, targetH, ambient);
         const points = computeHouseEavePoints(targetW, targetH, ledCount);
         ledPointsRef.current = points;
 
-        // 1. Additive downward scalloped wall-wash cones (signature Govee Permanent Outdoor Lights effect)
+        // Average spacing between adjacent pucks to gently balance additive overlap brightness
+        const approxSpacing =
+          points.length > 1
+            ? Math.max(
+                4,
+                Math.hypot(points[1].x - points[0].x, points[1].y - points[0].y)
+              )
+            : 20;
+
+        // 1. Additive downward wide-angle wedges clipped cleanly to the house facade
+        ctx.save();
+        traceHouseWallPath(ctx, targetW, targetH);
+        ctx.clip();
+        ctx.globalCompositeOperation = 'lighter';
+
+        for (let i = 0; i < points.length; i++) {
+          const pt = points[i];
+          const c = colors[i] || { r: 0, g: 0, b: 0 };
+          const maxC = Math.max(c.r, c.g, c.b);
+          if (maxC < 2) continue;
+
+          const r = Math.round(c.r);
+          const g = Math.round(c.g);
+          const b = Math.round(c.b);
+          const intensity = maxC / 255;
+
+          const coneLen = pt.coneLength * (0.62 + 0.45 * intensity);
+          const coneHalf = pt.coneHalfWidth * throwScale * (0.85 + 0.35 * intensity);
+          const overlapFactor = Math.max(1, coneHalf / approxSpacing);
+          const alphaNorm = 1 / Math.pow(overlapFactor, 0.35);
+
+          drawFeatheredWedge(
+            ctx,
+            pt.x,
+            pt.y + 1,
+            2.2,
+            coneHalf,
+            coneLen,
+            r,
+            g,
+            b,
+            0.62 * intensity * alphaNorm,
+            0.27 * intensity * alphaNorm,
+            0.08 * intensity * alphaNorm
+          );
+        }
+        ctx.restore();
+
+        // 2. Tight soffit halo bloom right on the eave overhang
         ctx.save();
         ctx.globalCompositeOperation = 'lighter';
         for (let i = 0; i < points.length; i++) {
@@ -350,26 +495,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           const g = Math.round(c.g);
           const b = Math.round(c.b);
           const intensity = maxC / 255;
-          const coneLen = pt.coneLength * (0.55 + 0.45 * intensity);
-          const coneHalf = pt.coneHalfWidth * (0.85 + 0.35 * intensity);
 
-          // Triangular wall-wash cone gradient
-          const coneGrad = ctx.createLinearGradient(pt.x, pt.y, pt.x, pt.y + coneLen);
-          coneGrad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${0.62 * intensity})`);
-          coneGrad.addColorStop(0.28, `rgba(${r}, ${g}, ${b}, ${0.26 * intensity})`);
-          coneGrad.addColorStop(0.7, `rgba(${r}, ${g}, ${b}, ${0.07 * intensity})`);
-          coneGrad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-
-          ctx.fillStyle = coneGrad;
-          ctx.beginPath();
-          ctx.moveTo(pt.x - 2.2, pt.y + 1);
-          ctx.lineTo(pt.x + 2.2, pt.y + 1);
-          ctx.lineTo(pt.x + coneHalf, pt.y + coneLen);
-          ctx.lineTo(pt.x - coneHalf, pt.y + coneLen);
-          ctx.closePath();
-          ctx.fill();
-
-          // Tight soffit halo bloom
           const haloRadius = 10 + 12 * intensity;
           const haloGrad = ctx.createRadialGradient(pt.x, pt.y, 0.5, pt.x, pt.y, haloRadius);
           haloGrad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${0.85 * intensity})`);
@@ -382,7 +508,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
         }
         ctx.restore();
 
-        // 2. Physical LED puck housings & bright lens cores
+        // 3. Physical LED puck housings & bright lens cores
         for (let i = 0; i < points.length; i++) {
           const pt = points[i];
           const c = colors[i] || { r: 0, g: 0, b: 0 };
@@ -420,9 +546,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
         ctx.fillRect(0, 0, targetW, targetH);
 
         const padX = 36;
-        const barY = targetH * 0.26;
+        const barY = targetH * 0.24;
         const usableW = targetW - padX * 2;
-        const wallH = targetH * 0.60;
+        const wallH = targetH * 0.66;
 
         // Backing architectural wall surface
         const wallGrad = ctx.createLinearGradient(0, barY, 0, barY + wallH);
@@ -437,15 +563,18 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
 
         const points: LedPoint[] = [];
         const step = usableW / Math.max(1, ledCount - 1);
-        const coneHalf = Math.max(10, Math.min(32, step * 1.1));
+        const coneHalf = Math.max(16, Math.min(60, step * 1.65));
 
         for (let i = 0; i < ledCount; i++) {
           const x = ledCount === 1 ? targetW / 2 : padX + i * step;
-          points.push({ x, y: barY + 2, nx: 0, ny: 1, index: i, coneLength: wallH * 0.92, coneHalfWidth: coneHalf });
+          points.push({ x, y: barY + 2, nx: 0, ny: 1, index: i, coneLength: wallH * 0.94, coneHalfWidth: coneHalf });
         }
         ledPointsRef.current = points;
 
         ctx.save();
+        ctx.beginPath();
+        ctx.rect(padX - 12, barY, usableW + 24, wallH);
+        ctx.clip();
         ctx.globalCompositeOperation = 'lighter';
         for (let i = 0; i < points.length; i++) {
           const pt = points[i];
@@ -457,18 +586,24 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           const g = Math.round(c.g);
           const b = Math.round(c.b);
 
-          const grad = ctx.createLinearGradient(pt.x, pt.y, pt.x, pt.y + pt.coneLength);
-          grad.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${0.72 * intensity})`);
-          grad.addColorStop(0.35, `rgba(${r}, ${g}, ${b}, ${0.25 * intensity})`);
-          grad.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
-          ctx.fillStyle = grad;
-          ctx.beginPath();
-          ctx.moveTo(pt.x - 3, pt.y);
-          ctx.lineTo(pt.x + 3, pt.y);
-          ctx.lineTo(pt.x + pt.coneHalfWidth, pt.y + pt.coneLength);
-          ctx.lineTo(pt.x - pt.coneHalfWidth, pt.y + pt.coneLength);
-          ctx.closePath();
-          ctx.fill();
+          const bottomHalf = pt.coneHalfWidth * throwScale;
+          const overlapFactor = Math.max(1, bottomHalf / Math.max(4, step));
+          const alphaNorm = 1 / Math.pow(overlapFactor, 0.35);
+
+          drawFeatheredWedge(
+            ctx,
+            pt.x,
+            pt.y,
+            3,
+            bottomHalf,
+            pt.coneLength,
+            r,
+            g,
+            b,
+            0.7 * intensity * alphaNorm,
+            0.27 * intensity * alphaNorm,
+            0.08 * intensity * alphaNorm
+          );
         }
         ctx.restore();
 
@@ -590,7 +725,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [colorsRef, ledCount, previewMode, ambient]);
+  }, [colorsRef, ledCount, previewMode, ambient, beamThrow]);
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -663,7 +798,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
-          {/* Draft Mode vs Live Sync Toggle & Go Live Button */}
+          {/* Draft Mode vs Live Sync Toggle, Recall Live & Push Live */}
           <div className="flex items-center gap-1 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
             <button
               type="button"
@@ -673,7 +808,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
                   ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
                   : 'text-[#64748B] hover:text-[#CBD5E1]'
               }`}
-              title="Draft mode: edits update web preview only without spamming lights over LAN"
+              title="Draft mode: edits update web preview only without changing physical lights"
             >
               Draft
             </button>
@@ -685,21 +820,32 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
                   ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
                   : 'text-[#64748B] hover:text-[#CBD5E1]'
               }`}
-              title="Live sync mode: edits instantly stream to physical lights"
+              title="Live sync mode: recalls what is currently active on the backend without pushing your draft, then syncs subsequent edits live"
             >
               Live Sync
             </button>
           </div>
 
+          <button
+            type="button"
+            onClick={onRecallLive}
+            disabled={isRecallingLive}
+            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#CBD5E1] hover:text-[#F8FAFC] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+            title="Recall what is currently active on the lighting backend and enter Live Sync without pushing your draft"
+          >
+            <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${isRecallingLive ? 'animate-spin' : ''}`} />
+            <span>Recall Live</span>
+          </button>
+
           {isDraftMode && (
             <button
               type="button"
               onClick={onGoLive}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap cursor-pointer"
-              title="Push current preview frame immediately to physical lights"
+              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Push your current draft preview to the physical lights"
             >
               <Zap className="w-3.5 h-3.5 fill-current" />
-              <span>Go Live</span>
+              <span>Push Live</span>
             </button>
           )}
           {/* Master Brightness */}
@@ -715,10 +861,33 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
               step={1}
               value={masterBrightness}
               onChange={(e) => onMasterBrightnessChange(Number(e.target.value))}
-              className="studio-slider w-16 sm:w-28"
+              className="studio-slider w-16 sm:w-24"
             />
             <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-8 sm:w-9 text-right">
               {masterBrightness}%
+            </span>
+          </div>
+
+          {/* Preview Beam Throw / Color Mixing Spread */}
+          <div
+            className="flex items-center gap-2"
+            title="Adjust preview beam throw width to match how much neighboring lights overlap and mix on your wall"
+          >
+            <label htmlFor="preview-beam-throw" className="text-xs text-[#94A3B8] whitespace-nowrap">
+              Throw
+            </label>
+            <input
+              id="preview-beam-throw"
+              type="range"
+              min={60}
+              max={220}
+              step={5}
+              value={beamThrow}
+              onChange={(e) => setBeamThrow(Number(e.target.value))}
+              className="studio-slider w-16 lg:w-20"
+            />
+            <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-9 text-right">
+              {beamThrow}%
             </span>
           </div>
 
