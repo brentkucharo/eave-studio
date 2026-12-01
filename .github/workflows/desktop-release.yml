@@ -54,7 +54,9 @@ jobs:
         run: npm run build
 
       - name: Generate native app icons (.ico / .icns / PNGs)
-        run: npx --yes @tauri-apps/cli@2 icon src-tauri/icons/app-icon.png
+        run: |
+          node scripts/ensure-app-icon.mjs
+          npx --yes @tauri-apps/cli@2 icon src-tauri/icons/app-icon.png
 
       - name: Compile standalone Eave Studio server sidecar
         run: node scripts/build-sidecar.mjs --target ${{ matrix.target }}

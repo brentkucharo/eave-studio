@@ -6,11 +6,11 @@
   "scripts": {
     "dev": "NODE_ENV=development tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
+    "build": "node scripts/ensure-app-icon.mjs && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit",
-    "desktop:icons": "npx --yes @tauri-apps/cli@2 icon src-tauri/icons/app-icon.png",
+    "desktop:icons": "node scripts/ensure-app-icon.mjs && npx --yes @tauri-apps/cli@2 icon src-tauri/icons/app-icon.png",
     "desktop:sidecar": "node scripts/build-sidecar.mjs",
     "desktop:build": "npm run desktop:icons && npm run desktop:sidecar && npx --yes @tauri-apps/cli@2 build"
   },
