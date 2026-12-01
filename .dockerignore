@@ -7,4 +7,3 @@ data
 !.env.example
 *.log
 src-tauri
-scripts

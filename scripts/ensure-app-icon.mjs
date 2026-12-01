@@ -220,7 +220,9 @@ function renderEaveStudioIcon(size) {
 }
 
 const TARGETS = [
-  { filePath: ICON_PATH, size: SIZE },
+  ...(fs.existsSync(path.resolve(process.cwd(), 'src-tauri'))
+    ? [{ filePath: ICON_PATH, size: SIZE }]
+    : []),
   { filePath: path.resolve(process.cwd(), 'public', 'apple-touch-icon.png'), size: 180 },
   { filePath: path.resolve(process.cwd(), 'public', 'favicon-32x32.png'), size: 32 },
 ];
