@@ -5,16 +5,19 @@ import {
   LocateFixed,
   Play,
   Plus,
+  Sun,
   Sunrise,
   Sunset,
   Trash2,
 } from 'lucide-react';
 import {
+  calculateSolarBrightness,
   calculateSolarTimes,
   findNextScheduledEvent,
   formatClockTime,
   formatRelativeDuration,
   formatTriggerSummary,
+  normalizeSolarBrightness,
   PRESET_CITIES,
   resolveRuleTimeForDate,
 } from '../engine/solarCalc';
@@ -24,6 +27,7 @@ import type {
   ScheduleConfig,
   ScheduleRule,
   ScheduleTriggerType,
+  SolarBrightnessConfig,
   SolarLocation,
 } from '../types/lighting';
 
@@ -95,6 +99,119 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
         : null,
     [schedule.enabled, schedule.rules, schedule.location, now]
   );
+
+  const solarBrightnessCfg = useMemo(
+    () => normalizeSolarBrightness(schedule.solarBrightness),
+    [schedule.solarBrightness]
+  );
+
+  const solarBrightnessNow = useMemo(
+    () => calculateSolarBrightness(now, schedule.location, solarBrightnessCfg),
+    [now, schedule.location, solarBrightnessCfg]
+  );
+
+  const todayKey = `${now.getFullYear()}-${now.getMonth()}-${now.getDate()}`;
+
+  const solarCurve = useMemo(() => {
+    const startOfDay = new Date(now.getFullYear(), now.getMonth(), now.getDate(), 0, 0, 0, 0);
+    const startMs = startOfDay.getTime();
+    const dayMs = 24 * 60 * 60 * 1000;
+
+    const svgW = 480;
+    const svgH = 144;
+    const padL = 34;
+    const padR = 12;
+    const padT = 14;
+    const padB = 24;
+    const plotW = svgW - padL - padR;
+    const plotH = svgH - padT - padB;
+
+    const xForTime = (date: Date | null): number | null => {
+      if (!date) return null;
+      const frac = Math.max(0, Math.min(1, (date.getTime() - startMs) / dayMs));
+      return padL + frac * plotW;
+    };
+
+    const yForBrightness = (b: number): number => {
+      const clamped = Math.max(0, Math.min(100, b));
+      return padT + plotH * (1 - clamped / 100);
+    };
+
+    const steps = 96;
+    const pts: Array<{ x: number; y: number }> = [];
+    for (let i = 0; i <= steps; i++) {
+      const frac = i / steps;
+      const sampleDate = new Date(startMs + frac * dayMs);
+      const st = calculateSolarBrightness(sampleDate, schedule.location, solarBrightnessCfg);
+      pts.push({
+        x: padL + frac * plotW,
+        y: yForBrightness(st.brightness),
+      });
+    }
+
+    const linePath = pts
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'} ${p.x.toFixed(1)} ${p.y.toFixed(1)}`)
+      .join(' ');
+    const baselineY = padT + plotH;
+    const areaPath = `${linePath} L ${(padL + plotW).toFixed(1)} ${baselineY.toFixed(1)} L ${padL.toFixed(1)} ${baselineY.toFixed(1)} Z`;
+
+    const dawnStartX = xForTime(solarBrightnessNow.dawnStart);
+    const dawnEndX = xForTime(solarBrightnessNow.dawnEnd);
+    const duskStartX = xForTime(solarBrightnessNow.duskStart);
+    const duskEndX = xForTime(solarBrightnessNow.duskEnd);
+
+    const nowFrac = Math.max(0, Math.min(1, (now.getTime() - startMs) / dayMs));
+    const nowX = padL + nowFrac * plotW;
+    const nowY = yForBrightness(solarBrightnessNow.brightness);
+
+    return {
+      svgW,
+      svgH,
+      padL,
+      padR,
+      padT,
+      padB,
+      plotW,
+      plotH,
+      linePath,
+      areaPath,
+      dawnStartX,
+      dawnEndX,
+      duskStartX,
+      duskEndX,
+      nowX,
+      nowY,
+      y100: yForBrightness(100),
+      y50: yForBrightness(50),
+      y0: yForBrightness(0),
+    };
+  }, [
+    todayKey,
+    schedule.location,
+    solarBrightnessCfg,
+    solarBrightnessNow.dawnStart,
+    solarBrightnessNow.dawnEnd,
+    solarBrightnessNow.duskStart,
+    solarBrightnessNow.duskEnd,
+    solarBrightnessNow.brightness,
+    now,
+  ]);
+
+  const updateSolarBrightness = (patch: Partial<SolarBrightnessConfig>) => {
+    const merged: SolarBrightnessConfig = {
+      ...solarBrightnessCfg,
+      ...patch,
+    };
+    if (patch.minBrightness !== undefined && merged.minBrightness > merged.maxBrightness) {
+      merged.maxBrightness = merged.minBrightness;
+    } else if (patch.maxBrightness !== undefined && merged.maxBrightness < merged.minBrightness) {
+      merged.minBrightness = merged.maxBrightness;
+    }
+    onUpdateSchedule({
+      ...schedule,
+      solarBrightness: normalizeSolarBrightness(merged),
+    });
+  };
 
   const updateLocation = (patch: Partial<SolarLocation>) => {
     onUpdateSchedule({
@@ -412,6 +529,372 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
             {locError}
           </div>
         )}
+      </section>
+
+      {/* Solar Adaptive Brightness */}
+      <section className="border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-4 px-5 py-3.5 border-b border-[#1D222E]">
+          <div className="flex items-start gap-2.5">
+            <Sun
+              className={`w-4 h-4 mt-0.5 shrink-0 ${
+                solarBrightnessCfg.enabled ? 'text-amber-400' : 'text-[#64748B]'
+              }`}
+            />
+            <div>
+              <h3 className="text-sm font-semibold text-[#F8FAFC]">
+                Solar Adaptive Brightness
+              </h3>
+              <p className="text-xs text-[#64748B] mt-0.5">
+                Holds max brightness during daylight, dims gradually after sunset to night minimum, and brightens smoothly before sunrise.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-4">
+            <div className="text-right">
+              <div className="font-mono tabular-nums text-sm font-semibold text-amber-300">
+                {solarBrightnessNow.brightness}%
+              </div>
+              <div className="text-[11px] text-[#94A3B8]">
+                {solarBrightnessNow.phaseLabel}
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2.5 cursor-pointer select-none">
+              <span className="text-xs font-medium text-[#CBD5E1] whitespace-nowrap">
+                {solarBrightnessCfg.enabled ? 'Auto Brightness On' : 'Manual Brightness'}
+              </span>
+              <button
+                type="button"
+                role="switch"
+                aria-checked={solarBrightnessCfg.enabled}
+                onClick={() =>
+                  updateSolarBrightness({ enabled: !solarBrightnessCfg.enabled })
+                }
+                className={`relative inline-flex h-6 w-11 items-center rounded-full transition-colors cursor-pointer ${
+                  solarBrightnessCfg.enabled ? 'bg-amber-500' : 'bg-[#232936]'
+                }`}
+              >
+                <span
+                  className={`inline-block h-4 w-4 transform rounded-full bg-[#0A0C10] transition-transform ${
+                    solarBrightnessCfg.enabled ? 'translate-x-6' : 'translate-x-1'
+                  }`}
+                />
+              </button>
+            </label>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-[#1D222E] bg-[#0D1017]">
+          {/* Controls Column */}
+          <div className="lg:col-span-5 p-5 flex flex-col gap-4">
+            {/* Daylight Max Brightness */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="solar-max-brightness"
+                  className="text-xs font-medium text-[#CBD5E1]"
+                >
+                  Daylight Max Brightness
+                </label>
+                <span className="font-mono tabular-nums text-xs font-semibold text-amber-300">
+                  {solarBrightnessCfg.maxBrightness}%
+                </span>
+              </div>
+              <input
+                id="solar-max-brightness"
+                type="range"
+                min={5}
+                max={100}
+                step={1}
+                value={solarBrightnessCfg.maxBrightness}
+                onChange={(e) =>
+                  updateSolarBrightness({ maxBrightness: Number(e.target.value) })
+                }
+                className="studio-slider w-full"
+              />
+              <p className="text-[11px] text-[#64748B] mt-1">
+                Active once the sun has risen ({formatClockTime(solarToday.sunrise)}) until sunset ({formatClockTime(solarToday.sunset)}).
+              </p>
+            </div>
+
+            {/* Fully Dark Min Brightness */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="solar-min-brightness"
+                  className="text-xs font-medium text-[#CBD5E1]"
+                >
+                  Fully Dark Min Brightness
+                </label>
+                <span className="font-mono tabular-nums text-xs font-semibold text-[#E2E8F0]">
+                  {solarBrightnessCfg.minBrightness}%
+                </span>
+              </div>
+              <input
+                id="solar-min-brightness"
+                type="range"
+                min={5}
+                max={100}
+                step={1}
+                value={solarBrightnessCfg.minBrightness}
+                onChange={(e) =>
+                  updateSolarBrightness({ minBrightness: Number(e.target.value) })
+                }
+                className="studio-slider w-full"
+              />
+              <p className="text-[11px] text-[#64748B] mt-1">
+                Held once dusk twilight completes ({formatClockTime(solarBrightnessNow.duskEnd)}) until dawn begins ({formatClockTime(solarBrightnessNow.dawnStart)}).
+              </p>
+            </div>
+
+            {/* Twilight Transition Duration */}
+            <div>
+              <div className="flex items-center justify-between gap-2 mb-1.5">
+                <label
+                  htmlFor="solar-twilight-minutes"
+                  className="text-xs font-medium text-[#CBD5E1]"
+                >
+                  Twilight Transition Window
+                </label>
+                <span className="font-mono tabular-nums text-xs font-semibold text-[#CBD5E1]">
+                  {solarBrightnessCfg.twilightMinutes} min
+                </span>
+              </div>
+              <input
+                id="solar-twilight-minutes"
+                type="range"
+                min={15}
+                max={180}
+                step={5}
+                value={solarBrightnessCfg.twilightMinutes}
+                onChange={(e) =>
+                  updateSolarBrightness({ twilightMinutes: Number(e.target.value) })
+                }
+                className="studio-slider w-full"
+              />
+              <div className="flex flex-wrap items-center gap-1.5 mt-2">
+                {[30, 45, 60, 90, 120].map((mins) => (
+                  <button
+                    key={mins}
+                    type="button"
+                    onClick={() => updateSolarBrightness({ twilightMinutes: mins })}
+                    className={`px-2 py-0.5 text-[11px] font-mono tabular-nums rounded border transition-colors cursor-pointer ${
+                      solarBrightnessCfg.twilightMinutes === mins
+                        ? 'bg-amber-500/20 border-amber-500/40 text-amber-300'
+                        : 'bg-[#11151E] border-[#232936] text-[#94A3B8] hover:text-[#F1F5F9]'
+                    }`}
+                  >
+                    {mins}m
+                  </button>
+                ))}
+              </div>
+            </div>
+          </div>
+
+          {/* 24-Hour Brightness Curve Column */}
+          <div className="lg:col-span-7 p-5 flex flex-col justify-between gap-3">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-medium text-[#CBD5E1]">
+                24-Hour Solar Brightness Curve
+              </span>
+              <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                {solarBrightnessCfg.enabled
+                  ? 'Active on Preview & 24/7 LAN Stream'
+                  : 'Preview only — toggle switch above to activate'}
+              </span>
+            </div>
+
+            <div className="rounded-md bg-[#090C12] border border-[#1D222E] px-2 pt-2 pb-1">
+              <svg
+                viewBox={`0 0 ${solarCurve.svgW} ${solarCurve.svgH}`}
+                className="w-full h-36 block"
+                role="img"
+                aria-label="24-hour solar brightness curve"
+              >
+                <defs>
+                  <linearGradient id="solarCurveFill" x1="0" y1="0" x2="0" y2="1">
+                    <stop
+                      offset="0%"
+                      stopColor={solarBrightnessCfg.enabled ? '#F59E0B' : '#94A3B8'}
+                      stopOpacity="0.28"
+                    />
+                    <stop
+                      offset="100%"
+                      stopColor={solarBrightnessCfg.enabled ? '#F59E0B' : '#94A3B8'}
+                      stopOpacity="0.02"
+                    />
+                  </linearGradient>
+                </defs>
+
+                {/* Dawn twilight band */}
+                {solarCurve.dawnStartX !== null &&
+                  solarCurve.dawnEndX !== null &&
+                  solarCurve.dawnEndX > solarCurve.dawnStartX && (
+                    <rect
+                      x={solarCurve.dawnStartX}
+                      y={solarCurve.padT}
+                      width={solarCurve.dawnEndX - solarCurve.dawnStartX}
+                      height={solarCurve.plotH}
+                      fill="#F59E0B"
+                      fillOpacity="0.08"
+                    />
+                  )}
+
+                {/* Dusk twilight band */}
+                {solarCurve.duskStartX !== null &&
+                  solarCurve.duskEndX !== null &&
+                  solarCurve.duskEndX > solarCurve.duskStartX && (
+                    <rect
+                      x={solarCurve.duskStartX}
+                      y={solarCurve.padT}
+                      width={solarCurve.duskEndX - solarCurve.duskStartX}
+                      height={solarCurve.plotH}
+                      fill="#F59E0B"
+                      fillOpacity="0.08"
+                    />
+                  )}
+
+                {/* Horizontal gridlines */}
+                {[
+                  { y: solarCurve.y100, label: '100%' },
+                  { y: solarCurve.y50, label: '50%' },
+                  { y: solarCurve.y0, label: '0%' },
+                ].map((g) => (
+                  <g key={g.label}>
+                    <line
+                      x1={solarCurve.padL}
+                      x2={solarCurve.svgW - solarCurve.padR}
+                      y1={g.y}
+                      y2={g.y}
+                      stroke="#1D222E"
+                      strokeDasharray={g.label === '0%' ? undefined : '3 3'}
+                    />
+                    <text
+                      x={solarCurve.padL - 6}
+                      y={g.y + 3}
+                      textAnchor="end"
+                      fill="#64748B"
+                      fontSize="9"
+                      fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                    >
+                      {g.label}
+                    </text>
+                  </g>
+                ))}
+
+                {/* Sunrise & Sunset vertical reference lines */}
+                {solarCurve.dawnEndX !== null && (
+                  <line
+                    x1={solarCurve.dawnEndX}
+                    x2={solarCurve.dawnEndX}
+                    y1={solarCurve.padT}
+                    y2={solarCurve.padT + solarCurve.plotH}
+                    stroke="#F59E0B"
+                    strokeOpacity="0.35"
+                    strokeDasharray="2 3"
+                  />
+                )}
+                {solarCurve.duskStartX !== null && (
+                  <line
+                    x1={solarCurve.duskStartX}
+                    x2={solarCurve.duskStartX}
+                    y1={solarCurve.padT}
+                    y2={solarCurve.padT + solarCurve.plotH}
+                    stroke="#F59E0B"
+                    strokeOpacity="0.35"
+                    strokeDasharray="2 3"
+                  />
+                )}
+
+                {/* Filled area & brightness curve */}
+                <path d={solarCurve.areaPath} fill="url(#solarCurveFill)" />
+                <path
+                  d={solarCurve.linePath}
+                  fill="none"
+                  stroke={solarBrightnessCfg.enabled ? '#F59E0B' : '#94A3B8'}
+                  strokeWidth="2"
+                  strokeLinejoin="round"
+                />
+
+                {/* Current time indicator */}
+                <line
+                  x1={solarCurve.nowX}
+                  x2={solarCurve.nowX}
+                  y1={solarCurve.padT}
+                  y2={solarCurve.padT + solarCurve.plotH}
+                  stroke="#E2E8F0"
+                  strokeOpacity="0.35"
+                  strokeWidth="1"
+                />
+                <circle
+                  cx={solarCurve.nowX}
+                  cy={solarCurve.nowY}
+                  r="6"
+                  fill={solarBrightnessCfg.enabled ? '#F59E0B' : '#94A3B8'}
+                  fillOpacity="0.25"
+                />
+                <circle
+                  cx={solarCurve.nowX}
+                  cy={solarCurve.nowY}
+                  r="3.2"
+                  fill={solarBrightnessCfg.enabled ? '#FBBF24' : '#CBD5E1'}
+                  stroke="#0A0C10"
+                  strokeWidth="1.2"
+                />
+
+                {/* X-axis clock ticks */}
+                {[
+                  { frac: 0, label: '12a' },
+                  { frac: 0.25, label: '6a' },
+                  { frac: 0.5, label: '12p' },
+                  { frac: 0.75, label: '6p' },
+                  { frac: 1, label: '12a' },
+                ].map((tick, idx) => (
+                  <text
+                    key={`${tick.label}-${idx}`}
+                    x={solarCurve.padL + tick.frac * solarCurve.plotW}
+                    y={solarCurve.svgH - 6}
+                    textAnchor={idx === 0 ? 'start' : idx === 4 ? 'end' : 'middle'}
+                    fill="#64748B"
+                    fontSize="9"
+                    fontFamily="ui-monospace, SFMono-Regular, Menlo, monospace"
+                  >
+                    {tick.label}
+                  </text>
+                ))}
+              </svg>
+            </div>
+
+            {/* 4-point solar milestone strip */}
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
+              <div className="px-2.5 py-1.5 rounded bg-[#11151E] border border-[#1D222E]">
+                <div className="text-[10px] text-[#64748B]">Dawn Ramp</div>
+                <div className="font-mono tabular-nums text-[#CBD5E1] mt-0.5">
+                  {formatClockTime(solarBrightnessNow.dawnStart)}
+                </div>
+              </div>
+              <div className="px-2.5 py-1.5 rounded bg-[#11151E] border border-[#1D222E]">
+                <div className="text-[10px] text-[#64748B]">Full Day ({solarBrightnessCfg.maxBrightness}%)</div>
+                <div className="font-mono tabular-nums text-amber-300 mt-0.5">
+                  {formatClockTime(solarBrightnessNow.dawnEnd)}
+                </div>
+              </div>
+              <div className="px-2.5 py-1.5 rounded bg-[#11151E] border border-[#1D222E]">
+                <div className="text-[10px] text-[#64748B]">Dusk Dim</div>
+                <div className="font-mono tabular-nums text-amber-300 mt-0.5">
+                  {formatClockTime(solarBrightnessNow.duskStart)}
+                </div>
+              </div>
+              <div className="px-2.5 py-1.5 rounded bg-[#11151E] border border-[#1D222E]">
+                <div className="text-[10px] text-[#64748B]">Full Dark ({solarBrightnessCfg.minBrightness}%)</div>
+                <div className="font-mono tabular-nums text-[#CBD5E1] mt-0.5">
+                  {formatClockTime(solarBrightnessNow.duskEnd)}
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">

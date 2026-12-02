@@ -8,6 +8,7 @@ import { PresetsPanel } from './components/PresetsPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
 import { RooflinePreview } from './components/RooflinePreview';
 import { SchedulePanel } from './components/SchedulePanel';
+import { normalizeHexToFullValue, normalizeLayerColors } from './engine/colorHsv';
 import {
   createLayer,
   EFFECT_DEFINITIONS,
@@ -30,7 +31,12 @@ import {
   HARDWARE_KITS,
   mergePresetsWithBuiltins,
 } from './engine/presets';
-import { resolveRuleTimeForDate } from './engine/solarCalc';
+import {
+  calculateSolarBrightness,
+  DEFAULT_SOLAR_BRIGHTNESS,
+  normalizeSolarBrightness,
+  resolveRuleTimeForDate,
+} from './engine/solarCalc';
 import type {
   ColorSwatch,
   DeviceConfig,
@@ -84,6 +90,7 @@ const DEFAULT_SCHEDULE: ScheduleConfig = {
       presetId: 'current',
     },
   ],
+  solarBrightness: { ...DEFAULT_SOLAR_BRIGHTNESS },
 };
 
 const DEFAULT_DEVICE: DeviceConfig = {
@@ -98,13 +105,15 @@ const DEFAULT_DEVICE: DeviceConfig = {
 };
 
 function cloneLayers(layers: EffectLayer[]): EffectLayer[] {
-  return layers.map((l) => ({
-    ...l,
-    params: {
-      ...l.params,
-      puckColors: l.params.puckColors ? { ...l.params.puckColors } : {},
-    },
-  }));
+  return layers.map((l) =>
+    normalizeLayerColors({
+      ...l,
+      params: {
+        ...l.params,
+        puckColors: l.params.puckColors ? { ...l.params.puckColors } : {},
+      },
+    })
+  );
 }
 
 function isComboPreset(preset: ScenePreset | null | undefined): boolean {
@@ -149,7 +158,11 @@ function loadCustomPresets(): ScenePreset[] {
     const raw = localStorage.getItem(STORAGE_CUSTOM_PRESETS_KEY);
     if (!raw) return [];
     const parsed = JSON.parse(raw);
-    return Array.isArray(parsed) ? parsed : [];
+    if (!Array.isArray(parsed)) return [];
+    return parsed.map((p: ScenePreset) => ({
+      ...p,
+      layers: Array.isArray(p.layers) ? cloneLayers(p.layers) : [],
+    }));
   } catch {
     return [];
   }
@@ -170,11 +183,14 @@ function loadSavedPalette(): ColorSwatch[] {
           typeof item.hex === 'string' &&
           /^#[0-9a-fA-F]{6}$/.test(item.hex)
       )
-      .map((item) => ({
-        id: item.id,
-        name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : item.hex.toUpperCase(),
-        hex: item.hex.toUpperCase(),
-      }));
+      .map((item) => {
+        const hex = normalizeHexToFullValue(item.hex);
+        return {
+          id: item.id,
+          name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : hex,
+          hex,
+        };
+      });
   } catch {
     return DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw }));
   }
@@ -201,6 +217,7 @@ function loadSavedSchedule(): ScheduleConfig {
           longitude: Number(parsed.location.longitude),
         },
         rules: parsed.rules,
+        solarBrightness: normalizeSolarBrightness(parsed.solarBrightness),
       };
     }
     return DEFAULT_SCHEDULE;
@@ -259,6 +276,7 @@ export default function App() {
 
   const activePresetName = activePreset ? activePreset.name : undefined;
   const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
+  const [solarClockMs, setSolarClockMs] = useState<number>(() => Date.now());
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
   const [lastExecutedNote, setLastExecutedNote] = useState<string | null>(null);
@@ -431,7 +449,10 @@ export default function App() {
 
           if (data.persisted && data.state) {
             if (data.state.schedule) {
-              setSchedule(data.state.schedule);
+              setSchedule({
+                ...data.state.schedule,
+                solarBrightness: normalizeSolarBrightness(data.state.schedule.solarBrightness),
+              });
             }
             if (data.state.device) {
               setDevice((prev) => ({ ...prev, ...data.state.device }));
@@ -456,7 +477,12 @@ export default function App() {
               setComboStepIndex(data.comboStepIndex);
             }
             if (Array.isArray(data.state.colorPalette)) {
-              setColorPalette(data.state.colorPalette);
+              setColorPalette(
+                data.state.colorPalette.map((sw: ColorSwatch) => ({
+                  ...sw,
+                  hex: normalizeHexToFullValue(sw.hex),
+                }))
+              );
             }
             setServerSyncedAt(data.state.updatedAt || Date.now());
           }
@@ -505,13 +531,36 @@ export default function App() {
       : `/api/govee/${route}`;
   }, []);
 
+  const isSolarBrightnessActive = Boolean(schedule.solarBrightness?.enabled);
+
+  useEffect(() => {
+    if (!isSolarBrightnessActive) return;
+    setSolarClockMs(Date.now());
+    const timer = window.setInterval(() => setSolarClockMs(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [isSolarBrightnessActive]);
+
+  const solarBrightnessState = useMemo(
+    () =>
+      calculateSolarBrightness(
+        new Date(solarClockMs),
+        schedule.location,
+        schedule.solarBrightness
+      ),
+    [solarClockMs, schedule.location, schedule.solarBrightness]
+  );
+
+  const effectiveBrightness = isSolarBrightnessActive
+    ? solarBrightnessState.brightness
+    : masterBrightness;
+
   useEffect(() => {
     layersRef.current = layers;
   }, [layers]);
 
   useEffect(() => {
-    brightnessRef.current = masterBrightness;
-  }, [masterBrightness]);
+    brightnessRef.current = effectiveBrightness;
+  }, [effectiveBrightness]);
 
   useEffect(() => {
     deviceRef.current = device;
@@ -927,7 +976,7 @@ export default function App() {
           body: JSON.stringify({
             device: deviceRef.current,
             layers: layersRef.current,
-            masterBrightness: brightnessRef.current,
+            masterBrightness,
             activePresetId,
             label: 'Live Server Stream',
           }),
@@ -963,6 +1012,7 @@ export default function App() {
     isCloudHosted,
     checkLocalBridge,
     activePresetId,
+    masterBrightness,
     appendLog,
   ]);
 
@@ -1724,8 +1774,9 @@ export default function App() {
 
   const handleAddPaletteSwatch = useCallback(
     (hex: string, name?: string) => {
-      const normalized = hex.trim().toUpperCase();
-      if (!/^#[0-9A-F]{6}$/.test(normalized)) return;
+      const cleaned = hex.trim().toUpperCase();
+      if (!/^#[0-9A-F]{6}$/.test(cleaned)) return;
+      const normalized = normalizeHexToFullValue(cleaned);
       const swatch: ColorSwatch = {
         id: `sw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: name?.trim() ? name.trim().slice(0, 32) : normalized,
@@ -1889,8 +1940,11 @@ export default function App() {
           isPlaying={isPlaying}
           onTogglePlay={() => setIsPlaying((p) => !p)}
           onResetEngine={() => engineRef.current.reset()}
-          masterBrightness={masterBrightness}
+          masterBrightness={effectiveBrightness}
           onMasterBrightnessChange={setMasterBrightness}
+          solarBrightnessActive={isSolarBrightnessActive}
+          solarBrightnessLabel={`${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}`}
+          onClickSolarBadge={() => setActiveTab('schedule')}
           previewMode={previewMode}
           onPreviewModeChange={setPreviewMode}
           kitLabel={kitLabel}

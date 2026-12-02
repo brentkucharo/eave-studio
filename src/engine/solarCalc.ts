@@ -1,4 +1,4 @@
-import type { ScheduleRule, SolarLocation } from '../types/lighting.ts';
+import type { ScheduleRule, SolarBrightnessConfig, SolarLocation } from '../types/lighting.ts';
 
 /**
  * Pure offline NOAA Solar Position Algorithm for computing local sunrise & sunset.
@@ -253,4 +253,181 @@ export function formatRelativeDuration(target: Date, now: Date = new Date()): st
   const days = Math.floor(hrs / 24);
   const remHrs = hrs % 24;
   return remHrs > 0 ? `in ${days}d ${remHrs}h` : `in ${days}d`;
+}
+
+export const DEFAULT_SOLAR_BRIGHTNESS: SolarBrightnessConfig = {
+  enabled: false,
+  minBrightness: 30,
+  maxBrightness: 100,
+  twilightMinutes: 60,
+};
+
+export function normalizeSolarBrightness(
+  raw?: Partial<SolarBrightnessConfig> | null
+): SolarBrightnessConfig {
+  const maxBrightness = Math.max(
+    5,
+    Math.min(100, Math.round(Number(raw?.maxBrightness ?? DEFAULT_SOLAR_BRIGHTNESS.maxBrightness)))
+  );
+  const minBrightness = Math.max(
+    5,
+    Math.min(
+      maxBrightness,
+      Math.round(Number(raw?.minBrightness ?? DEFAULT_SOLAR_BRIGHTNESS.minBrightness))
+    )
+  );
+  const twilightMinutes = Math.max(
+    15,
+    Math.min(180, Math.round(Number(raw?.twilightMinutes ?? DEFAULT_SOLAR_BRIGHTNESS.twilightMinutes)))
+  );
+  return {
+    enabled: Boolean(raw?.enabled),
+    minBrightness,
+    maxBrightness,
+    twilightMinutes,
+  };
+}
+
+export type SolarBrightnessPhase = 'day' | 'dusk' | 'night' | 'dawn';
+
+export interface SolarBrightnessState {
+  brightness: number; // 5..100 integer
+  factor: number; // 0 (fully dark / min) .. 1 (daylight / max)
+  phase: SolarBrightnessPhase;
+  phaseLabel: string;
+  dawnStart: Date | null;
+  dawnEnd: Date | null;
+  duskStart: Date | null;
+  duskEnd: Date | null;
+}
+
+function cosineEase(t: number): number {
+  const clamped = Math.max(0, Math.min(1, t));
+  return 0.5 - 0.5 * Math.cos(Math.PI * clamped);
+}
+
+/**
+ * Computes brightness based on local sunrise/sunset:
+ *  - Daylight (sunrise .. sunset): maxBrightness
+ *  - Dusk (sunset .. sunset + twilightMinutes): smooth cosine ramp max -> min
+ *  - Full Dark (night): minBrightness
+ *  - Dawn (sunrise - twilightMinutes .. sunrise): smooth cosine ramp min -> max
+ */
+export function calculateSolarBrightness(
+  now: Date,
+  location: SolarLocation,
+  rawConfig?: Partial<SolarBrightnessConfig> | null
+): SolarBrightnessState {
+  const cfg = normalizeSolarBrightness(rawConfig);
+  const today = calculateSolarTimes(now, location.latitude, location.longitude);
+  const twilightMs = cfg.twilightMinutes * 60000;
+
+  if (!today.sunrise || !today.sunset) {
+    const isMidnightSun = (today.daylightMinutes ?? 0) >= 720;
+    const factor = isMidnightSun ? 1 : 0;
+    return {
+      brightness: isMidnightSun ? cfg.maxBrightness : cfg.minBrightness,
+      factor,
+      phase: isMidnightSun ? 'day' : 'night',
+      phaseLabel: isMidnightSun ? 'Daylight (Max)' : 'Fully Dark (Min)',
+      dawnStart: null,
+      dawnEnd: null,
+      duskStart: null,
+      duskEnd: null,
+    };
+  }
+
+  const dawnStart = new Date(today.sunrise.getTime() - twilightMs);
+  const dawnEnd = today.sunrise;
+  const duskStart = today.sunset;
+  const duskEnd = new Date(today.sunset.getTime() + twilightMs);
+
+  const tNow = now.getTime();
+  let factor = 0;
+  let phase: SolarBrightnessPhase = 'night';
+
+  if (tNow >= dawnEnd.getTime() && tNow <= duskStart.getTime()) {
+    factor = 1;
+    phase = 'day';
+  } else if (tNow < dawnEnd.getTime()) {
+    // Check dawn ramp before today's sunrise
+    let dawnFactor = 0;
+    if (tNow >= dawnStart.getTime()) {
+      dawnFactor = cosineEase((tNow - dawnStart.getTime()) / twilightMs);
+    }
+
+    // Also check if yesterday's dusk twilight carried past midnight (high-latitude summer)
+    let prevDuskFactor = 0;
+    const yesterdayDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() - 1, 12, 0, 0, 0);
+    const yesterday = calculateSolarTimes(yesterdayDate, location.latitude, location.longitude);
+    if (yesterday.sunset) {
+      const prevDuskEnd = yesterday.sunset.getTime() + twilightMs;
+      if (tNow <= prevDuskEnd) {
+        prevDuskFactor = cosineEase(1 - (tNow - yesterday.sunset.getTime()) / twilightMs);
+      }
+    }
+
+    if (dawnFactor >= prevDuskFactor && dawnFactor > 0) {
+      factor = dawnFactor;
+      phase = 'dawn';
+    } else if (prevDuskFactor > 0) {
+      factor = prevDuskFactor;
+      phase = 'dusk';
+    } else {
+      factor = 0;
+      phase = 'night';
+    }
+  } else {
+    // After today's sunset
+    let duskFactor = 0;
+    if (tNow <= duskEnd.getTime()) {
+      duskFactor = cosineEase(1 - (tNow - duskStart.getTime()) / twilightMs);
+    }
+
+    // Also check if tomorrow's dawn twilight starts before midnight (high-latitude summer)
+    let nextDawnFactor = 0;
+    const tomorrowDate = new Date(now.getFullYear(), now.getMonth(), now.getDate() + 1, 12, 0, 0, 0);
+    const tomorrow = calculateSolarTimes(tomorrowDate, location.latitude, location.longitude);
+    if (tomorrow.sunrise) {
+      const nextDawnStart = tomorrow.sunrise.getTime() - twilightMs;
+      if (tNow >= nextDawnStart) {
+        nextDawnFactor = cosineEase((tNow - nextDawnStart) / twilightMs);
+      }
+    }
+
+    if (duskFactor >= nextDawnFactor && duskFactor > 0) {
+      factor = duskFactor;
+      phase = 'dusk';
+    } else if (nextDawnFactor > 0) {
+      factor = nextDawnFactor;
+      phase = 'dawn';
+    } else {
+      factor = 0;
+      phase = 'night';
+    }
+  }
+
+  const brightness = Math.round(
+    cfg.minBrightness + (cfg.maxBrightness - cfg.minBrightness) * factor
+  );
+
+  const phaseLabel =
+    phase === 'day'
+      ? 'Daylight (Max)'
+      : phase === 'dusk'
+        ? 'Dusk Dimming'
+        : phase === 'dawn'
+          ? 'Dawn Brightening'
+          : 'Fully Dark (Min)';
+
+  return {
+    brightness: Math.max(5, Math.min(100, brightness)),
+    factor,
+    phase,
+    phaseLabel,
+    dawnStart,
+    dawnEnd,
+    duskStart,
+    duskEnd,
+  };
 }

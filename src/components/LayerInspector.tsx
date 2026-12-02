@@ -1,5 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, RotateCcw, Sliders } from 'lucide-react';
+import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
 import { EFFECT_DEFINITIONS, EFFECT_LIST } from '../engine/effectsEngine';
 import type {
   BlendMode,
@@ -9,6 +10,7 @@ import type {
   EffectType,
 } from '../types/lighting';
 import { GlobalPaletteBar } from './GlobalPaletteBar';
+import { HsvColorPopover } from './HsvColorPicker';
 import { PuckPainterPanel } from './PuckPainterPanel';
 
 interface LayerInspectorProps {
@@ -49,9 +51,14 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   onResetPalette,
 }) => {
   const [targetColorKey, setTargetColorKey] = useState<'colorA' | 'colorB' | 'colorC'>('colorA');
+  const [openColorPicker, setOpenColorPicker] = useState<{
+    key: 'colorA' | 'colorB' | 'colorC';
+    anchorEl: HTMLElement;
+  } | null>(null);
 
   useEffect(() => {
     setTargetColorKey('colorA');
+    setOpenColorPicker(null);
   }, [layer?.id, layer?.type]);
 
   if (!layer) {
@@ -190,60 +197,92 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           {/* Color Pickers (hidden for Individual Pucks, which has integrated per-puck color controls) */}
           {layer.type !== 'puck_painter' ? (
             <div className="space-y-3 pt-1">
-              <span className="block text-xs font-medium text-[#94A3B8]">Color Palette</span>
-              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2.5">
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-xs font-medium text-[#94A3B8]">LED Colors (HSV)</span>
+                <span className="font-mono tabular-nums text-[10px] text-[#64748B]">
+                  V locked 100%
+                </span>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2">
                 {def.colors.map((colorSlot) => {
-                  const value = layer.params[colorSlot.key];
-                  const isTargeted = def.colors.length > 1 && activeColorKey === colorSlot.key;
+                  const value = normalizeHexToFullValue(layer.params[colorSlot.key]);
+                  const isTargeted =
+                    (def.colors.length > 1 && activeColorKey === colorSlot.key) ||
+                    openColorPicker?.key === colorSlot.key;
+                  const isPickerOpen = openColorPicker?.key === colorSlot.key;
                   return (
-                    <div
+                    <button
                       key={colorSlot.key}
-                      onClick={() => setTargetColorKey(colorSlot.key)}
-                      className={`flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#0D1017] border transition-colors cursor-pointer ${
+                      type="button"
+                      onClick={(e) => {
+                        const anchorEl = e.currentTarget;
+                        setTargetColorKey(colorSlot.key);
+                        setOpenColorPicker((prev) =>
+                          prev?.key === colorSlot.key
+                            ? null
+                            : { key: colorSlot.key, anchorEl }
+                        );
+                      }}
+                      title={`Click to edit ${colorSlot.label} in HSV picker`}
+                      aria-expanded={isPickerOpen}
+                      className={`w-full flex items-center justify-between gap-3 px-3 py-2 rounded-md bg-[#0D1017] border text-left transition-colors cursor-pointer ${
                         isTargeted
-                          ? 'border-amber-500/50'
+                          ? 'border-amber-500/60 bg-[#121723]'
                           : 'border-[#1E2430] hover:border-[#2C3548]'
                       }`}
                     >
                       <div className="flex items-center gap-2.5 min-w-0">
-                        <label
-                          className="relative w-7 h-7 rounded cursor-pointer overflow-hidden border border-white/20 shrink-0"
-                          onClick={(e) => e.stopPropagation()}
-                        >
-                          <input
-                            type="color"
-                            value={value}
-                            onChange={(e) => {
-                              setTargetColorKey(colorSlot.key);
-                              onUpdateParam(layer.id, colorSlot.key, e.target.value);
-                            }}
-                            className="absolute inset-0 w-10 h-10 -left-1.5 -top-1.5 cursor-pointer opacity-0"
-                            aria-label={colorSlot.label}
-                          />
-                          <span
-                            className="block w-full h-full"
-                            style={{ backgroundColor: value }}
-                          />
-                        </label>
+                        <span
+                          className="w-6 h-6 rounded border border-white/25 shrink-0"
+                          style={{
+                            backgroundColor: value,
+                            boxShadow: `0 0 8px ${value}44`,
+                          }}
+                        />
                         <span className="text-xs font-medium text-[#CBD5E1] truncate">
                           {colorSlot.label}
                         </span>
                       </div>
-                      <span className="font-mono tabular-nums text-xs text-[#94A3B8] uppercase">
-                        {value}
+                      <span className="font-mono tabular-nums text-[11px] text-[#94A3B8] whitespace-nowrap shrink-0">
+                        {formatHsvCompact(value)}
                       </span>
-                    </div>
+                    </button>
                   );
                 })}
               </div>
+
+              {/* Popover HSV Color Picker — opens only when user clicks a color slot */}
+              <HsvColorPopover
+                open={Boolean(openColorPicker)}
+                anchorEl={openColorPicker?.anchorEl ?? null}
+                onClose={() => setOpenColorPicker(null)}
+                value={
+                  openColorPicker
+                    ? layer.params[openColorPicker.key]
+                    : layer.params[activeColorKey]
+                }
+                label={
+                  openColorPicker
+                    ? def.colors.find((c) => c.key === openColorPicker.key)?.label
+                    : undefined
+                }
+                onChange={(hex) => {
+                  if (openColorPicker) {
+                    onUpdateParam(layer.id, openColorPicker.key, hex);
+                  }
+                }}
+              />
 
               {/* Editable Global Color Palette */}
               <div className="pt-1">
                 <GlobalPaletteBar
                   palette={palette}
-                  activeHex={layer.params[activeColorKey]}
+                  activeHex={normalizeHexToFullValue(layer.params[activeColorKey])}
                   targetLabel={resolvedColorSlot ? `sets ${resolvedColorSlot.label}` : undefined}
-                  onSelectColor={(hex) => onUpdateParam(layer.id, activeColorKey, hex)}
+                  onSelectColor={(hex) =>
+                    onUpdateParam(layer.id, activeColorKey, normalizeHexToFullValue(hex))
+                  }
                   onAddSwatch={onAddSwatch}
                   onRemoveSwatch={onRemoveSwatch}
                   onResetPalette={onResetPalette}

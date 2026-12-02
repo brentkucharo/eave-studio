@@ -1,6 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Pencil, Plus, RotateCcw, X } from 'lucide-react';
+import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
 import type { ColorSwatch } from '../types/lighting';
+import { HsvColorPopover } from './HsvColorPicker';
 
 interface GlobalPaletteBarProps {
   palette: ColorSwatch[];
@@ -23,33 +25,36 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
 }) => {
   const [isAdding, setIsAdding] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
-  const [draftHex, setDraftHex] = useState(activeHex || '#FFE4B5');
+  const [draftHex, setDraftHex] = useState(() => normalizeHexToFullValue(activeHex || '#FFE4B5'));
   const [draftName, setDraftName] = useState('');
+  const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
 
   // Keep draft color synced to the current active color when opening the add form
   useEffect(() => {
     if (!isAdding && activeHex) {
-      setDraftHex(activeHex);
+      setDraftHex(normalizeHexToFullValue(activeHex));
     }
   }, [activeHex, isAdding]);
 
   const handleConfirmAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = draftHex.trim().toUpperCase();
-    if (!/^#[0-9A-F]{6}$/.test(cleaned)) return;
+    const cleaned = normalizeHexToFullValue(draftHex);
     onAddSwatch(cleaned, draftName.trim() || undefined);
     setDraftName('');
+    setPickerAnchor(null);
     setIsAdding(false);
   };
 
   const handleOpenAdd = () => {
-    setDraftHex(activeHex || '#FFE4B5');
+    setDraftHex(normalizeHexToFullValue(activeHex || '#FFE4B5'));
     setDraftName('');
+    setPickerAnchor(null);
     setIsEditing(false);
     setIsAdding((v) => !v);
   };
 
   const handleToggleEdit = () => {
+    setPickerAnchor(null);
     setIsAdding(false);
     setIsEditing((v) => !v);
   };
@@ -108,14 +113,14 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
                   type="button"
                   title={
                     isEditing
-                      ? `Remove ${sw.name} (${sw.hex})`
-                      : `${sw.name} (${sw.hex})`
+                      ? `Remove ${sw.name} (${formatHsvCompact(sw.hex)})`
+                      : `${sw.name} · H/S ${formatHsvCompact(sw.hex)} (${sw.hex})`
                   }
                   onClick={() => {
                     if (isEditing) {
                       onRemoveSwatch(sw.id);
                     } else {
-                      onSelectColor(sw.hex);
+                      onSelectColor(normalizeHexToFullValue(sw.hex));
                     }
                   }}
                   className={`relative w-6 h-6 rounded border transition-transform hover:scale-110 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${
@@ -157,31 +162,40 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
         )}
       </div>
 
-      {/* Inline Add Swatch Form */}
+      {/* Inline Add Swatch Form (HSV V=100% popover on swatch click) */}
       {isAdding && (
         <form
           onSubmit={handleConfirmAdd}
           className="flex flex-wrap items-center gap-2 p-2 rounded-md bg-[#0A0C10] border border-[#232936]"
         >
-          <label
-            className="relative w-7 h-7 rounded cursor-pointer overflow-hidden border border-white/25 shrink-0"
-            title="Choose swatch color"
-          >
-            <input
-              type="color"
-              value={draftHex}
-              onChange={(e) => setDraftHex(e.target.value.toUpperCase())}
-              className="absolute inset-0 w-10 h-10 -left-1.5 -top-1.5 cursor-pointer opacity-0"
-              aria-label="New swatch color"
-            />
-            <span className="block w-full h-full" style={{ backgroundColor: draftHex }} />
-          </label>
+          <button
+            type="button"
+            onClick={(e) => {
+              const anchorEl = e.currentTarget;
+              setPickerAnchor((prev) => (prev ? null : anchorEl));
+            }}
+            aria-expanded={Boolean(pickerAnchor)}
+            aria-label="Choose new swatch HSV color"
+            title={`Click to pick HSV color (${formatHsvCompact(draftHex)})`}
+            className="w-7 h-7 rounded cursor-pointer border border-white/25 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+            style={{ backgroundColor: draftHex }}
+          />
+
+          <HsvColorPopover
+            open={Boolean(pickerAnchor)}
+            anchorEl={pickerAnchor}
+            onClose={() => setPickerAnchor(null)}
+            value={draftHex}
+            onChange={setDraftHex}
+            label="New Palette Swatch"
+            compact
+          />
 
           <input
             type="text"
             value={draftName}
             onChange={(e) => setDraftName(e.target.value)}
-            placeholder={draftHex.toUpperCase()}
+            placeholder={draftHex}
             maxLength={32}
             aria-label="Swatch name (optional)"
             className="flex-1 min-w-[110px] bg-[#11151E] border border-[#232936] focus:border-amber-500 rounded px-2 py-1 text-xs text-[#F8FAFC] placeholder:text-[#64748B] focus:outline-none"
@@ -195,7 +209,10 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
           </button>
           <button
             type="button"
-            onClick={() => setIsAdding(false)}
+            onClick={() => {
+              setPickerAnchor(null);
+              setIsAdding(false);
+            }}
             className="px-2 py-1 text-xs text-[#94A3B8] hover:text-[#F8FAFC] rounded transition-colors whitespace-nowrap cursor-pointer"
           >
             Cancel

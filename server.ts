@@ -3,6 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
+import { normalizeHexToFullValue, normalizeLayerColors } from './src/engine/colorHsv.ts';
 import { LightingEngine } from './src/engine/effectsEngine.ts';
 import {
   buildBrightnessCommand,
@@ -25,7 +26,12 @@ import {
   getBuiltinPresetById,
   mergePresetsWithBuiltins,
 } from './src/engine/presets.ts';
-import { resolveRuleTimeForDate } from './src/engine/solarCalc.ts';
+import {
+  calculateSolarBrightness,
+  normalizeSolarBrightness,
+  resolveRuleTimeForDate,
+  type SolarBrightnessState,
+} from './src/engine/solarCalc.ts';
 import type {
   ActivityLogCategory,
   ActivityLogEntry,
@@ -38,6 +44,7 @@ import type {
   ScheduleConfig,
   ScheduleRule,
   ScenePreset,
+  SolarBrightnessConfig,
 } from './src/types/lighting.ts';
 
 function resolveModuleDir(): string {
@@ -128,7 +135,7 @@ function sanitizeColorPalette(raw: unknown): ColorSwatch[] | null {
     const obj = item as Record<string, unknown>;
     const rawHex = typeof obj.hex === 'string' ? obj.hex.trim() : '';
     if (!/^#[0-9a-fA-F]{6}$/.test(rawHex)) continue;
-    const hex = rawHex.toUpperCase();
+    const hex = normalizeHexToFullValue(rawHex);
     const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `sw-${i}-${hex.slice(1)}`;
     const id = seenIds.has(rawId) ? `${rawId}-${i}` : rawId;
     seenIds.add(id);
@@ -178,7 +185,7 @@ function loadPersistedState(): void {
         device: parsed.device ?? serverState.device,
         layers:
           Array.isArray(parsed.layers) && parsed.layers.length > 0
-            ? parsed.layers
+            ? parsed.layers.map((l: EffectLayer) => normalizeLayerColors(l))
             : serverState.layers,
         masterBrightness:
           typeof parsed.masterBrightness === 'number'
@@ -188,7 +195,14 @@ function loadPersistedState(): void {
           typeof parsed.activePresetId === 'string' || parsed.activePresetId === null
             ? parsed.activePresetId
             : serverState.activePresetId,
-        customPresets: Array.isArray(parsed.customPresets) ? parsed.customPresets : [],
+        customPresets: Array.isArray(parsed.customPresets)
+          ? parsed.customPresets.map((p: ScenePreset) => ({
+              ...p,
+              layers: Array.isArray(p.layers)
+                ? p.layers.map((l: EffectLayer) => normalizeLayerColors(l))
+                : [],
+            }))
+          : [],
         colorPalette: loadedPalette ?? serverState.colorPalette,
         activityLogs: sanitizeActivityLogs(parsed.activityLogs),
         isStreaming: Boolean(parsed.isStreaming),
@@ -411,6 +425,42 @@ function stopHeadlessStream(sendDisablePacket = false, persistStop = true): void
   }
 }
 
+let cachedSolarBrightness: { computedAt: number; state: SolarBrightnessState } | null = null;
+let lastLoggedSolarPhase: string | null = null;
+
+function invalidateSolarBrightnessCache(): void {
+  cachedSolarBrightness = null;
+}
+
+function getEffectiveServerBrightness(nowMs: number, logTransitions = false): number {
+  const sb = serverState.schedule?.solarBrightness;
+  if (!sb?.enabled || !serverState.schedule?.location) {
+    lastLoggedSolarPhase = null;
+    return serverState.masterBrightness;
+  }
+
+  if (!cachedSolarBrightness || nowMs - cachedSolarBrightness.computedAt >= 5000) {
+    cachedSolarBrightness = {
+      computedAt: nowMs,
+      state: calculateSolarBrightness(new Date(nowMs), serverState.schedule.location, sb),
+    };
+  }
+
+  const state = cachedSolarBrightness.state;
+  if (logTransitions && state.phase !== lastLoggedSolarPhase) {
+    if (lastLoggedSolarPhase !== null) {
+      recordActivityLog(
+        'schedule',
+        'scene',
+        'Solar Brightness Phase',
+        `${state.phaseLabel} (${state.brightness}% brightness)`
+      );
+    }
+    lastLoggedSolarPhase = state.phase;
+  }
+  return state.brightness;
+}
+
 function attachHeadlessInterval(): void {
   if (headlessTimer) {
     clearInterval(headlessTimer);
@@ -435,11 +485,12 @@ function attachHeadlessInterval(): void {
     const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
 
+    const effectiveBrightness = getEffectiveServerBrightness(now, true);
     const frame = headlessEngine.step(
       dt,
       currentDev.ledCount,
       currentLayers,
-      serverState.masterBrightness
+      effectiveBrightness
     );
     const resampled = resampleLedArray(
       frame,
@@ -702,6 +753,9 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
       longitude: Math.max(-180, Math.min(180, lng)),
     },
     rules,
+    solarBrightness: normalizeSolarBrightness(
+      obj.solarBrightness as Partial<SolarBrightnessConfig> | null | undefined
+    ),
   };
 }
 
@@ -739,7 +793,9 @@ function sanitizeCustomPreset(raw: unknown): ScenePreset | null {
     : [];
 
   const isCombo = !builtinMatch && rawComboIds.length >= 2;
-  const validLayers = Array.isArray(p.layers) ? p.layers.slice(0, 16) : [];
+  const validLayers = Array.isArray(p.layers)
+    ? p.layers.slice(0, 16).map((l: EffectLayer) => normalizeLayerColors(l))
+    : [];
 
   if (!isCombo && validLayers.length === 0) {
     return null;
@@ -850,6 +906,7 @@ app.delete('/api/logs', (_req, res) => {
 app.post('/api/schedule/sync', (req, res) => {
   const prevScheduleEnabled = serverState.schedule?.enabled ?? null;
   const prevScheduleCount = serverState.schedule?.rules?.length ?? 0;
+  const prevSolarEnabled = Boolean(serverState.schedule?.solarBrightness?.enabled);
 
   const schedule = req.body?.schedule
     ? sanitizeScheduleConfig(req.body.schedule)
@@ -857,6 +914,9 @@ app.post('/api/schedule/sync', (req, res) => {
   if (req.body?.schedule && !schedule) {
     res.status(400).json({ error: 'Invalid schedule configuration or coordinates.' });
     return;
+  }
+  if (req.body?.schedule) {
+    invalidateSolarBrightnessCache();
   }
 
   const device = sanitizeDeviceConfig(req.body?.device, serverState.device);
@@ -958,6 +1018,23 @@ app.post('/api/schedule/sync', (req, res) => {
       'Updated Schedule',
       `Scheduler ${schedule.enabled ? 'enabled' : 'disabled'} (${schedule.rules.length} ${schedule.rules.length === 1 ? 'rule' : 'rules'})`,
       { coalesceMs: 2000, persist: false }
+    );
+  }
+
+  if (
+    req.body?.schedule &&
+    schedule?.solarBrightness &&
+    Boolean(schedule.solarBrightness.enabled) !== prevSolarEnabled
+  ) {
+    const sb = schedule.solarBrightness;
+    recordActivityLog(
+      'user',
+      'schedule',
+      'Updated Solar Brightness',
+      sb.enabled
+        ? `Solar adaptive brightness enabled (${sb.minBrightness}% night → ${sb.maxBrightness}% day, ${sb.twilightMinutes}m twilight)`
+        : 'Solar adaptive brightness disabled (manual brightness restored)',
+      { coalesceMs: 1500, persist: false }
     );
   }
 

@@ -20,6 +20,9 @@ interface RooflinePreviewProps {
   onGoLive: () => void;
   onRecallLive: () => void;
   isRecallingLive?: boolean;
+  solarBrightnessActive?: boolean;
+  solarBrightnessLabel?: string;
+  onClickSolarBadge?: () => void;
 }
 
 interface LedPoint {
@@ -376,6 +379,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   onGoLive,
   onRecallLive,
   isRecallingLive = false,
+  solarBrightnessActive = false,
+  solarBrightnessLabel,
+  onClickSolarBadge,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -1015,10 +1021,28 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
             </button>
           )}
           {/* Master Brightness */}
-          <div className="flex items-center gap-2">
-            <label htmlFor="master-brightness" className="text-xs text-[#94A3B8] whitespace-nowrap">
-              Master
-            </label>
+          <div
+            className="flex items-center gap-2"
+            title={
+              solarBrightnessActive
+                ? `Solar Adaptive Brightness active (${solarBrightnessLabel || `${masterBrightness}%`}). Click Solar to adjust on the Schedule tab.`
+                : 'Master brightness scale for all layers'
+            }
+          >
+            {solarBrightnessActive ? (
+              <button
+                type="button"
+                onClick={onClickSolarBadge}
+                className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
+              >
+                <Sun className="w-3.5 h-3.5" />
+                <span>Solar</span>
+              </button>
+            ) : (
+              <label htmlFor="master-brightness" className="text-xs text-[#94A3B8] whitespace-nowrap">
+                Master
+              </label>
+            )}
             <input
               id="master-brightness"
               type="range"
@@ -1026,10 +1050,15 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
               max={100}
               step={1}
               value={masterBrightness}
+              disabled={solarBrightnessActive}
               onChange={(e) => onMasterBrightnessChange(Number(e.target.value))}
-              className="studio-slider w-16 sm:w-24"
+              className={`studio-slider w-16 sm:w-24 ${solarBrightnessActive ? 'opacity-60 cursor-not-allowed' : ''}`}
             />
-            <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-8 sm:w-9 text-right">
+            <span
+              className={`font-mono tabular-nums text-xs w-8 sm:w-9 text-right ${
+                solarBrightnessActive ? 'text-amber-300 font-semibold' : 'text-[#CBD5E1]'
+              }`}
+            >
               {masterBrightness}%
             </span>
           </div>

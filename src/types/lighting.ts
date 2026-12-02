@@ -191,10 +191,18 @@ export interface ScheduleRule {
   presetId: string; // 'current' or preset ID
 }
 
+export interface SolarBrightnessConfig {
+  enabled: boolean;
+  minBrightness: number; // 5..100 (when fully dark)
+  maxBrightness: number; // 5..100 (from sunrise to sunset)
+  twilightMinutes: number; // 15..180 (gradual transition before sunrise & after sunset)
+}
+
 export interface ScheduleConfig {
   enabled: boolean;
   location: SolarLocation;
   rules: ScheduleRule[];
+  solarBrightness?: SolarBrightnessConfig;
 }
 
 export type ActivityLogSource = 'user' | 'schedule' | 'combo' | 'system';

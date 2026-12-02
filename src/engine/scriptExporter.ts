@@ -92,8 +92,15 @@ function sendRazerPacket(bytes) {
 }
 
 function hexToRgb(hex) {
-  const n = parseInt(hex.replace('#', ''), 16) || 0;
-  return { r: (n >> 16) & 255, g: (n >> 8) & 255, b: n & 255 };
+  const n = parseInt(String(hex || '').replace('#', ''), 16) || 0;
+  const r = (n >> 16) & 255, g = (n >> 8) & 255, b = n & 255;
+  const max = Math.max(r, g, b);
+  if (max <= 0) return { r: 255, g: 255, b: 255 };
+  if (max < 255) {
+    const s = 255 / max;
+    return { r: Math.round(r * s), g: Math.round(g * s), b: Math.round(b * s) };
+  }
+  return { r, g, b };
 }
 
 function lerpRgb(a, b, t) {

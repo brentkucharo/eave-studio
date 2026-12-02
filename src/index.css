@@ -144,6 +144,61 @@ input[type="range"].studio-dual-thumb::-moz-range-thumb {
   transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1), background-color 140ms ease;
 }
 
+/* HSV spectrum range slider thumbs over custom gradient tracks */
+input[type="range"].hsv-range {
+  -webkit-appearance: none;
+  appearance: none;
+  background: transparent;
+  margin: 0;
+  padding: 0;
+}
+
+input[type="range"].hsv-range:focus {
+  outline: none;
+}
+
+input[type="range"].hsv-range::-webkit-slider-runnable-track {
+  height: 10px;
+  background: transparent;
+}
+
+input[type="range"].hsv-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 16px;
+  width: 16px;
+  border-radius: 9999px;
+  background: #f8fafc;
+  border: 2px solid #0a0c10;
+  margin-top: -3px;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.75), 0 1px 4px rgba(0, 0, 0, 0.65);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+input[type="range"].hsv-range:hover::-webkit-slider-thumb {
+  transform: scale(1.1);
+}
+
+input[type="range"].hsv-range:focus-visible::-webkit-slider-thumb {
+  outline: 2px solid #f59e0b;
+  outline-offset: 2px;
+}
+
+input[type="range"].hsv-range::-moz-range-track {
+  height: 10px;
+  background: transparent;
+}
+
+input[type="range"].hsv-range::-moz-range-thumb {
+  height: 16px;
+  width: 16px;
+  border-radius: 9999px;
+  background: #f8fafc;
+  border: 2px solid #0a0c10;
+  box-shadow: 0 0 0 1.5px rgba(255, 255, 255, 0.75), 0 1px 4px rgba(0, 0, 0, 0.65);
+  transition: transform 140ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
 /* Subtle custom scrollbars for dark studio panels */
 ::-webkit-scrollbar {
   width: 6px;

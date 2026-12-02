@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, MousePointer2, Paintbrush, Plus, Trash2 } from 'lucide-react';
+import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
 import type { ColorSwatch } from '../types/lighting';
 import { GlobalPaletteBar } from './GlobalPaletteBar';
+import { HsvColorPopover } from './HsvColorPicker';
 
 interface PuckPainterPanelProps {
   ledCount: number;
@@ -57,7 +59,10 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
   const [tool, setTool] = useState<InteractionTool>('select');
   const [additiveSelect, setAdditiveSelect] = useState(false);
   const [selectedSet, setSelectedSet] = useState<Set<number>>(() => new Set());
-  const [activeColor, setActiveColor] = useState<string>(brushColor || '#FFE4B5');
+  const [activeColor, setActiveColor] = useState<string>(() =>
+    normalizeHexToFullValue(brushColor || '#FFE4B5')
+  );
+  const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
 
   const isDraggingRef = useRef(false);
   const dragModeRef = useRef<'replace' | 'add' | 'remove' | 'paint'>('replace');
@@ -93,8 +98,9 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
 
   // Sync external brushColor changes
   useEffect(() => {
-    if (brushColor && brushColor.toLowerCase() !== activeColor.toLowerCase()) {
-      setActiveColor(brushColor);
+    const norm = normalizeHexToFullValue(brushColor || '#FFE4B5');
+    if (norm.toLowerCase() !== activeColor.toLowerCase()) {
+      setActiveColor(norm);
     }
   }, [brushColor]);
 
@@ -139,10 +145,11 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
 
   const handlePickColor = useCallback(
     (hex: string) => {
-      setActiveColor(hex);
-      onChangeBrushColor(hex);
+      const normalized = normalizeHexToFullValue(hex);
+      setActiveColor(normalized);
+      onChangeBrushColor(normalized);
       if (selectedSet.size > 0) {
-        applyColorToIndices(selectedSet, hex);
+        applyColorToIndices(selectedSet, normalized);
       }
     },
     [selectedSet, applyColorToIndices, onChangeBrushColor]
@@ -396,23 +403,25 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
       <div className="flex flex-col gap-3 px-3.5 py-2.5 rounded-md bg-[#0D1017] border border-[#1E2430]">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
-            <label
-              className="relative w-8 h-8 rounded cursor-pointer overflow-hidden border border-white/25 shrink-0"
+            <button
+              type="button"
+              onClick={(e) => {
+                const anchorEl = e.currentTarget;
+                setPickerAnchor((prev) => (prev ? null : anchorEl));
+              }}
+              aria-expanded={Boolean(pickerAnchor)}
+              className="relative w-8 h-8 rounded cursor-pointer overflow-hidden border border-white/25 shrink-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400"
+              style={{
+                backgroundColor: activeColor,
+                boxShadow: `0 0 10px ${activeColor}55`,
+              }}
               title={
                 selectedSet.size > 0
-                  ? `Set color for ${selectedSet.size} selected puck${selectedSet.size === 1 ? '' : 's'}`
-                  : 'Choose active paint color'
+                  ? `Click to edit HSV color for ${selectedSet.size} selected puck${selectedSet.size === 1 ? '' : 's'}`
+                  : 'Click to edit active brush HSV color'
               }
-            >
-              <input
-                type="color"
-                value={activeColor}
-                onChange={(e) => handlePickColor(e.target.value)}
-                className="absolute inset-0 w-12 h-12 -left-2 -top-2 cursor-pointer opacity-0"
-                aria-label="Selected puck color"
-              />
-              <span className="block w-full h-full" style={{ backgroundColor: activeColor }} />
-            </label>
+              aria-label="Edit brush HSV color"
+            />
 
             <div className="flex flex-col min-w-0">
               <span className="text-xs font-medium text-[#E2E8F0] truncate">
@@ -424,9 +433,9 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
               </span>
               <span className="font-mono tabular-nums text-[11px] text-[#94A3B8] truncate">
                 {tool === 'paint'
-                  ? `${activeColor.toUpperCase()} · Drag across pucks to paint`
+                  ? `H/S ${formatHsvCompact(activeColor)} · Drag across pucks to paint`
                   : selectedSet.size > 0
-                    ? formatSelectionSummary(selectedIndices)
+                    ? `${formatHsvCompact(activeColor)} · ${formatSelectionSummary(selectedIndices)}`
                     : `${paintedCount}/${ledCount} pucks lit`}
               </span>
             </div>
@@ -444,6 +453,22 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
             </button>
           )}
         </div>
+
+        <HsvColorPopover
+          open={Boolean(pickerAnchor)}
+          anchorEl={pickerAnchor}
+          onClose={() => setPickerAnchor(null)}
+          value={activeColor}
+          onChange={handlePickColor}
+          label={
+            tool === 'paint'
+              ? 'Brush Color'
+              : selectedSet.size > 0
+                ? `${selectedSet.size} Selected Pucks`
+                : 'Brush Color'
+          }
+          compact
+        />
 
         <div className="pt-2 border-t border-[#1A202D]">
           <GlobalPaletteBar

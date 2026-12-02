@@ -8,21 +8,41 @@ import type {
 } from '../types/lighting.ts';
 
 export function hexToRgb(hex: string): RGB {
-  const clean = hex.replace('#', '').trim();
+  const clean = (hex || '').replace('#', '').trim();
+  let r = 255;
+  let g = 228;
+  let b = 181;
+
   if (clean.length === 3) {
+    const pr = parseInt(clean[0] + clean[0], 16);
+    const pg = parseInt(clean[1] + clean[1], 16);
+    const pb = parseInt(clean[2] + clean[2], 16);
+    if (!Number.isNaN(pr) && !Number.isNaN(pg) && !Number.isNaN(pb)) {
+      r = pr;
+      g = pg;
+      b = pb;
+    }
+  } else {
+    const num = parseInt(clean, 16);
+    if (!Number.isNaN(num)) {
+      r = (num >> 16) & 255;
+      g = (num >> 8) & 255;
+      b = num & 255;
+    }
+  }
+
+  // Always enforce HSV V = 100% (max channel = 255) so colors translate at full LED headroom
+  const max = Math.max(r, g, b);
+  if (max <= 0) return { r: 255, g: 255, b: 255 };
+  if (max < 255) {
+    const scale = 255 / max;
     return {
-      r: parseInt(clean[0] + clean[0], 16) || 0,
-      g: parseInt(clean[1] + clean[1], 16) || 0,
-      b: parseInt(clean[2] + clean[2], 16) || 0,
+      r: Math.round(r * scale),
+      g: Math.round(g * scale),
+      b: Math.round(b * scale),
     };
   }
-  const num = parseInt(clean, 16);
-  if (Number.isNaN(num)) return { r: 255, g: 200, b: 140 };
-  return {
-    r: (num >> 16) & 255,
-    g: (num >> 8) & 255,
-    b: num & 255,
-  };
+  return { r, g, b };
 }
 
 export function lerpRgb(a: RGB, b: RGB, t: number): RGB {
@@ -70,7 +90,7 @@ export function createBaseParams(overrides: Partial<EffectParams> = {}): EffectP
   return {
     colorA: '#FFF3D6',
     colorB: '#FFB347',
-    colorC: '#7DD3FC',
+    colorC: '#7DD6FF',
     speed: 45,
     density: 38,
     fadeRate: 52,
@@ -280,7 +300,7 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
     ],
     defaultParams: createBaseParams({
       colorA: '#FFB347',
-      colorB: '#2E1A08',
+      colorB: '#FF902B',
       gapSize: 1,
       offset: 0,
       minBrightness: 0,
@@ -333,9 +353,9 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
       },
     ],
     defaultParams: createBaseParams({
-      colorA: '#1E3A8A',
-      colorB: '#38BDF8',
-      colorC: '#0F172A',
+      colorA: '#386BFF',
+      colorB: '#3BC4FF',
+      colorC: '#5C7AFF',
       speed: 28,
       scale: 60,
       softness: 80,
@@ -368,7 +388,7 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
     ],
     defaultParams: createBaseParams({
       colorA: '#FFFFFF',
-      colorB: '#38BDF8',
+      colorB: '#3BC4FF',
       speed: 55,
       count: 2,
       tailLength: 14,
@@ -412,9 +432,9 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
       { key: 'density', label: 'Shimmer Depth', min: 10, max: 100, step: 1, unit: '%' },
     ],
     defaultParams: createBaseParams({
-      colorA: '#10B981',
-      colorB: '#6366F1',
-      colorC: '#064E3B',
+      colorA: '#17FF92',
+      colorB: '#696CFF',
+      colorC: '#0FFFCC',
       speed: 25,
       scale: 52,
       density: 65,
@@ -479,8 +499,8 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
       { key: 'softness', label: 'Edge Softness', min: 0, max: 100, step: 1, unit: '%' },
     ],
     defaultParams: createBaseParams({
-      colorA: '#EF4444',
-      colorB: '#10B981',
+      colorA: '#FF2B2B',
+      colorB: '#17FF92',
       speed: 35,
       groupSize: 3,
       gapSize: 3,
@@ -521,8 +541,8 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
       },
     ],
     defaultParams: createBaseParams({
-      colorA: '#F59E0B',
-      colorB: '#7C2D12',
+      colorA: '#FFA60D',
+      colorB: '#FF5D26',
       speed: 24,
       minBrightness: 15,
       maxBrightness: 95,
@@ -562,7 +582,7 @@ export const EFFECT_DEFINITIONS: Record<EffectType, EffectDefinition> = {
     ],
     defaultParams: createBaseParams({
       colorA: '#FFFFFF',
-      colorB: '#93C5FD',
+      colorB: '#94C7FF',
       density: 32,
       fadeRate: 78,
       colorVariance: 35,
