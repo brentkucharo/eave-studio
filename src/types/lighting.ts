@@ -112,7 +112,7 @@ export interface DiscoveredDevice {
   wifiVersionSoft?: string;
 }
 
-export type PreviewMode = 'house' | 'strip' | 'grid';
+export type PreviewMode = 'house' | 'strip' | 'ledstrip' | 'grid';
 
 export interface PacketSnapshot {
   timestamp: number;

@@ -642,6 +642,172 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
             ctx.stroke();
           }
         }
+      } else if (previewMode === 'ledstrip') {
+        // Realistic Addressable RGBIC LED Strip view (diffused strip + SMD 5050 diodes + wall spill)
+        ctx.fillStyle = ambient === 'night' ? '#07090E' : '#101521';
+        ctx.fillRect(0, 0, targetW, targetH);
+
+        const padX = 36;
+        const usableW = Math.max(40, targetW - padX * 2);
+        const stripY = targetH * 0.52;
+        const stripH = Math.max(16, Math.min(26, targetH * 0.12));
+        const halfH = stripH / 2;
+        const stripLeft = padX - 10;
+        const stripW = usableW + 20;
+        const step = usableW / Math.max(1, ledCount - 1);
+
+        const points: LedPoint[] = [];
+        for (let i = 0; i < ledCount; i++) {
+          const x = ledCount === 1 ? targetW / 2 : padX + i * step;
+          points.push({ x, y: stripY, nx: 0, ny: 1, index: i, coneLength: 0, coneHalfWidth: 0 });
+        }
+        ledPointsRef.current = points;
+
+        // 1. Soft ambient wall glow radiating above & below the LED strip
+        ctx.save();
+        ctx.globalCompositeOperation = 'lighter';
+        const glowRadiusY = Math.max(36, targetH * 0.34) * (0.72 + 0.28 * throwScale);
+        const glowRadiusX = Math.max(24, step * 1.9 * throwScale);
+        const overlapFactor = Math.max(1, (glowRadiusX * 1.2) / Math.max(4, step));
+        const glowNorm = 1 / Math.pow(overlapFactor, 0.52);
+
+        for (let i = 0; i < points.length; i++) {
+          const pt = points[i];
+          const c = colors[i] || { r: 0, g: 0, b: 0 };
+          const maxC = Math.max(c.r, c.g, c.b);
+          if (maxC < 2) continue;
+          const intensity = maxC / 255;
+          const r = Math.round(c.r);
+          const g = Math.round(c.g);
+          const b = Math.round(c.b);
+          const alpha = Math.min(0.42, 0.36 * intensity * glowNorm);
+
+          ctx.save();
+          ctx.translate(pt.x, stripY);
+          ctx.scale(glowRadiusX / Math.max(1, glowRadiusY), 1);
+          const halo = ctx.createRadialGradient(0, 0, 1, 0, 0, glowRadiusY);
+          halo.addColorStop(0, `rgba(${r}, ${g}, ${b}, ${alpha})`);
+          halo.addColorStop(0.38, `rgba(${r}, ${g}, ${b}, ${alpha * 0.45})`);
+          halo.addColorStop(0.75, `rgba(${r}, ${g}, ${b}, ${alpha * 0.12})`);
+          halo.addColorStop(1, `rgba(${r}, ${g}, ${b}, 0)`);
+          ctx.fillStyle = halo;
+          ctx.beginPath();
+          ctx.arc(0, 0, glowRadiusY, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.restore();
+        }
+        ctx.restore();
+
+        // 2. Physical flexible PCB / aluminum diffuser channel housing
+        const capRadius = halfH;
+        ctx.save();
+        ctx.beginPath();
+        ctx.roundRect(stripLeft, stripY - halfH, stripW, stripH, capRadius);
+        ctx.fillStyle = '#131722';
+        ctx.fill();
+        ctx.strokeStyle = '#252C3D';
+        ctx.lineWidth = 1.25;
+        ctx.stroke();
+
+        // Subtle copper cut-line markings along the strip PCB
+        const cutEvery = ledCount <= 24 ? 3 : ledCount <= 72 ? 6 : 12;
+        ctx.strokeStyle = 'rgba(180, 130, 70, 0.22)';
+        ctx.lineWidth = 1;
+        for (let i = cutEvery; i < ledCount; i += cutEvery) {
+          const cutX = padX + (i - 0.5) * step;
+          ctx.beginPath();
+          ctx.moveTo(cutX, stripY - halfH + 3);
+          ctx.lineTo(cutX, stripY + halfH - 3);
+          ctx.stroke();
+        }
+
+        // 3. Continuous glowing LED diffuser ribbon inside the channel
+        ctx.beginPath();
+        ctx.roundRect(
+          stripLeft + 2.5,
+          stripY - halfH + 2.5,
+          Math.max(4, stripW - 5),
+          Math.max(4, stripH - 5),
+          Math.max(2, capRadius - 2.5)
+        );
+        ctx.clip();
+
+        const ribbonGrad = ctx.createLinearGradient(padX, 0, padX + usableW, 0);
+        if (ledCount === 1) {
+          const c = colors[0] || { r: 0, g: 0, b: 0 };
+          const maxC = Math.max(c.r, c.g, c.b);
+          const col =
+            maxC > 2
+              ? `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, 0.88)`
+              : 'rgba(20, 25, 36, 0.4)';
+          ribbonGrad.addColorStop(0, col);
+          ribbonGrad.addColorStop(1, col);
+        } else {
+          for (let i = 0; i < ledCount; i++) {
+            const c = colors[i] || { r: 0, g: 0, b: 0 };
+            const maxC = Math.max(c.r, c.g, c.b);
+            const t = i / (ledCount - 1);
+            const alpha = maxC > 2 ? 0.28 + (maxC / 255) * 0.68 : 0.0;
+            ribbonGrad.addColorStop(
+              t,
+              `rgba(${Math.round(c.r)}, ${Math.round(c.g)}, ${Math.round(c.b)}, ${alpha})`
+            );
+          }
+        }
+        ctx.fillStyle = ribbonGrad;
+        ctx.fillRect(stripLeft, stripY - halfH, stripW, stripH);
+
+        // Subtle glass diffuser sheen along top edge of strip
+        const sheenGrad = ctx.createLinearGradient(0, stripY - halfH, 0, stripY + halfH);
+        sheenGrad.addColorStop(0, 'rgba(255, 255, 255, 0.16)');
+        sheenGrad.addColorStop(0.35, 'rgba(255, 255, 255, 0.02)');
+        sheenGrad.addColorStop(1, 'rgba(0, 0, 0, 0.24)');
+        ctx.fillStyle = sheenGrad;
+        ctx.fillRect(stripLeft, stripY - halfH, stripW, stripH);
+        ctx.restore();
+
+        // 4. Individual SMD 5050 LED diode chips & ruler ticks
+        const diodeW = Math.max(2.2, Math.min(8.5, step * 0.46));
+        const diodeH = Math.max(3.5, Math.min(9.5, stripH * 0.44));
+        const tickEvery = ledCount <= 20 ? 2 : ledCount <= 40 ? 5 : ledCount <= 80 ? 10 : 18;
+        ctx.font = '10px "JetBrains Mono", monospace';
+        ctx.textAlign = 'center';
+
+        for (let i = 0; i < points.length; i++) {
+          const pt = points[i];
+          const c = colors[i] || { r: 0, g: 0, b: 0 };
+          const maxC = Math.max(c.r, c.g, c.b);
+          const intensity = maxC / 255;
+
+          // Subtle SMD package outline
+          ctx.fillStyle = 'rgba(15, 20, 30, 0.55)';
+          ctx.fillRect(pt.x - diodeW / 2 - 0.5, stripY - diodeH / 2 - 0.5, diodeW + 1, diodeH + 1);
+
+          // Glowing LED die core
+          if (maxC > 2) {
+            const coreR = Math.min(255, Math.round(c.r + (255 - c.r) * intensity * 0.55));
+            const coreG = Math.min(255, Math.round(c.g + (255 - c.g) * intensity * 0.55));
+            const coreB = Math.min(255, Math.round(c.b + (255 - c.b) * intensity * 0.55));
+            ctx.fillStyle = `rgb(${coreR}, ${coreG}, ${coreB})`;
+            ctx.fillRect(pt.x - diodeW / 2, stripY - diodeH / 2, diodeW, diodeH);
+          } else {
+            ctx.fillStyle = '#252C3D';
+            ctx.fillRect(pt.x - diodeW / 2, stripY - diodeH / 2, diodeW, diodeH);
+          }
+
+          if (i === 0 || (i + 1) % tickEvery === 0 || i === ledCount - 1) {
+            ctx.fillStyle = '#64748B';
+            ctx.fillText(String(i + 1), pt.x, stripY - halfH - 10);
+          }
+
+          if (hoverIndexRef.current === i) {
+            ctx.strokeStyle = '#F59E0B';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.arc(pt.x, stripY, Math.max(8, halfH + 3), 0, Math.PI * 2);
+            ctx.stroke();
+          }
+        }
       } else {
         // Puck Matrix Grid view
         ctx.fillStyle = '#080A0F';
@@ -908,6 +1074,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
               [
                 { id: 'house', label: 'House' },
                 { id: 'strip', label: 'Linear' },
+                { id: 'ledstrip', label: 'LED Strip' },
                 { id: 'grid', label: 'Grid' },
               ] as const
             ).map((item) => (
@@ -985,7 +1152,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
             </div>
           ) : (
             <span className="hidden sm:inline text-[#64748B] bg-[#0A0C10]/65 px-2 py-0.5 rounded">
-              Hover any roofline puck to inspect live RGB output
+              {previewMode === 'ledstrip'
+                ? 'Hover any LED on the strip to inspect live RGB output'
+                : 'Hover any roofline puck to inspect live RGB output'}
             </span>
           )}
 
