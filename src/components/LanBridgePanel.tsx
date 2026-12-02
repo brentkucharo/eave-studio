@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -10,6 +10,7 @@ import {
   Power,
   Radio,
   RefreshCw,
+  SlidersHorizontal,
   Terminal,
   Wifi,
 } from 'lucide-react';
@@ -48,7 +49,7 @@ interface LanBridgePanelProps {
 }
 
 const ZONE_PRESETS = [
-  { value: 0, label: 'Native Kit LEDs' },
+  { value: 0, label: 'Native LEDs (1:1)' },
   { value: 3, label: '3 Segments (50 ft H805A)' },
   { value: 6, label: '6 Segments (100 ft H805B)' },
   { value: 9, label: '9 Segments (150 ft H805C)' },
@@ -59,6 +60,8 @@ const ZONE_PRESETS = [
   { value: 72, label: '72 LEDs' },
   { value: 108, label: '108 LEDs' },
 ];
+
+const CUSTOM_LED_QUICK_COUNTS = [10, 15, 20, 30, 50, 60, 100, 150];
 
 export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
   device,
@@ -90,16 +93,48 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
   const [copiedBridge, setCopiedBridge] = useState(false);
   const [copiedScript, setCopiedScript] = useState(false);
   const [actionBusy, setActionBusy] = useState<string | null>(null);
+  const [ledInput, setLedInput] = useState(String(device.ledCount));
+  const [segmentInput, setSegmentInput] = useState(String(device.razerOutputCount));
   const ipValid = isValidPrivateLanIp(device.ip);
   const needsBridge = isCloudHosted && !bridgeConnected;
+  const isCustomKit = device.kitId === 'custom';
+
+  useEffect(() => {
+    setLedInput(String(device.ledCount));
+  }, [device.ledCount]);
+
+  useEffect(() => {
+    setSegmentInput(String(device.razerOutputCount));
+  }, [device.razerOutputCount]);
 
   const handleKitSelect = (kitId: string) => {
+    if (kitId === 'custom') {
+      onUpdateDevice({ kitId: 'custom' });
+      return;
+    }
     const kit = HARDWARE_KITS.find((k) => k.id === kitId);
     if (!kit) return;
     onUpdateDevice({
       kitId: kit.id,
       ledCount: kit.ledCount,
       razerOutputCount: kit.defaultRazerZones,
+    });
+  };
+
+  const applyCustomLedCount = (nextCount: number) => {
+    const clamped = Math.max(1, Math.min(255, Math.round(nextCount)));
+    const keepMatched = device.razerOutputCount === device.ledCount;
+    onUpdateDevice({
+      kitId: 'custom',
+      ledCount: clamped,
+      ...(keepMatched ? { razerOutputCount: clamped } : {}),
+    });
+  };
+
+  const applySegmentCount = (nextSegments: number) => {
+    const clamped = Math.max(1, Math.min(255, Math.round(nextSegments)));
+    onUpdateDevice({
+      razerOutputCount: clamped,
     });
   };
 
@@ -394,12 +429,19 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
               </div>
             )}
 
-            {/* Hardware Kit Selection */}
+            {/* Hardware Model & LED Count Selection */}
             <div className="pt-2 border-t border-[#1D222E] space-y-3">
-              <span className="block text-xs font-medium text-[#94A3B8]">
-                Govee Permanent Outdoor Lights Elite Kit
-              </span>
-              <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+              <div className="flex items-center justify-between gap-2">
+                <span className="block text-xs font-medium text-[#94A3B8]">
+                  Govee Light Model &amp; LED Count
+                </span>
+                <span className="text-[11px] font-mono tabular-nums text-[#64748B]">
+                  {device.ledCount} LEDs → {device.razerOutputCount} Razer{' '}
+                  {device.razerOutputCount === 1 ? 'zone' : 'zones'}
+                </span>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2">
                 {HARDWARE_KITS.map((kit) => (
                   <button
                     key={kit.id}
@@ -417,7 +459,148 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
                     </span>
                   </button>
                 ))}
+
+                <button
+                  type="button"
+                  onClick={() => handleKitSelect('custom')}
+                  className={`flex flex-col items-start p-3 rounded-md border text-left transition-colors cursor-pointer ${
+                    isCustomKit
+                      ? 'bg-[#1A2130] border-amber-500/60 text-[#F8FAFC]'
+                      : 'bg-[#0D1017] border-[#1E2430] text-[#94A3B8] hover:border-[#2E374B]'
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-1 font-mono text-xs text-amber-400">
+                    <SlidersHorizontal className="w-3 h-3" />
+                    <span>Custom</span>
+                  </span>
+                  <span className="text-xs font-medium text-[#E2E8F0] mt-0.5">
+                    {isCustomKit ? `${device.ledCount} LEDs` : 'Any Govee Light'}
+                  </span>
+                </button>
               </div>
+
+              {isCustomKit && (
+                <div className="rounded-md border border-[#232936] bg-[#0D1017] p-4 space-y-3.5">
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+                    <div>
+                      <label
+                        htmlFor="custom-led-count"
+                        className="block text-xs font-medium text-[#94A3B8] mb-1.5"
+                      >
+                        LEDs / Individual Lights (1–255)
+                      </label>
+                      <input
+                        id="custom-led-count"
+                        type="number"
+                        min={1}
+                        max={255}
+                        step={1}
+                        value={ledInput}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setLedInput(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 255) {
+                            applyCustomLedCount(parsed);
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = Number(ledInput);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            const clamped = Math.max(1, Math.min(255, Math.round(parsed)));
+                            setLedInput(String(clamped));
+                            applyCustomLedCount(clamped);
+                          } else {
+                            setLedInput(String(device.ledCount));
+                          }
+                        }}
+                        className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 font-mono tabular-nums text-sm text-[#F8FAFC] focus:outline-none"
+                      />
+                      <p className="text-[11px] text-[#64748B] mt-1">
+                        Sets preview pucks, Puck Painter count, and default output length.
+                      </p>
+                    </div>
+
+                    <div>
+                      <div className="flex items-center justify-between mb-1.5">
+                        <label
+                          htmlFor="custom-segment-count"
+                          className="text-xs font-medium text-[#94A3B8]"
+                        >
+                          Razer Segments Sent (1–255)
+                        </label>
+                        {device.razerOutputCount !== device.ledCount && (
+                          <button
+                            type="button"
+                            onClick={() => applySegmentCount(device.ledCount)}
+                            className="text-[11px] text-amber-400 hover:text-amber-300 transition-colors cursor-pointer"
+                          >
+                            Match LEDs ({device.ledCount})
+                          </button>
+                        )}
+                      </div>
+                      <input
+                        id="custom-segment-count"
+                        type="number"
+                        min={1}
+                        max={255}
+                        step={1}
+                        value={segmentInput}
+                        onChange={(e) => {
+                          const raw = e.target.value;
+                          setSegmentInput(raw);
+                          const parsed = Number(raw);
+                          if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 255) {
+                            applySegmentCount(parsed);
+                          }
+                        }}
+                        onBlur={() => {
+                          const parsed = Number(segmentInput);
+                          if (Number.isFinite(parsed) && parsed >= 1) {
+                            const clamped = Math.max(1, Math.min(255, Math.round(parsed)));
+                            setSegmentInput(String(clamped));
+                            applySegmentCount(clamped);
+                          } else {
+                            setSegmentInput(String(device.razerOutputCount));
+                          }
+                        }}
+                        className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 font-mono tabular-nums text-sm text-[#F8FAFC] focus:outline-none"
+                      />
+                      <p className="text-[11px] text-[#64748B] mt-1">
+                        Match your Govee model&apos;s Razer segment count (strips/bars often use 10, 15, or 20).
+                      </p>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
+                    <span className="text-[11px] text-[#64748B] mr-1">Quick counts:</span>
+                    {CUSTOM_LED_QUICK_COUNTS.map((count) => {
+                      const active =
+                        device.ledCount === count && device.razerOutputCount === count;
+                      return (
+                        <button
+                          key={count}
+                          type="button"
+                          onClick={() =>
+                            onUpdateDevice({
+                              kitId: 'custom',
+                              ledCount: count,
+                              razerOutputCount: count,
+                            })
+                          }
+                          className={`px-2 py-1 text-[11px] font-mono tabular-nums rounded border transition-colors cursor-pointer ${
+                            active
+                              ? 'bg-amber-500/15 border-amber-500/50 text-amber-300'
+                              : 'bg-[#0A0C10] border-[#202634] text-[#94A3B8] hover:text-[#F8FAFC] hover:border-[#2E374B]'
+                          }`}
+                        >
+                          {count}
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+              )}
             </div>
 
             {/* Protocol Streaming Parameters */}
@@ -426,29 +609,69 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
                 <label htmlFor="razer-zones" className="block text-xs font-medium text-[#94A3B8] mb-1.5">
                   Razer Packet Zone Mapping
                 </label>
-                <select
-                  id="razer-zones"
-                  value={
-                    device.razerOutputCount === device.ledCount
-                      ? 0
-                      : device.razerOutputCount
-                  }
-                  onChange={(e) => {
-                    const val = Number(e.target.value);
-                    onUpdateDevice({
-                      razerOutputCount: val === 0 ? device.ledCount : val,
-                    });
-                  }}
-                  className="w-full bg-[#0A0C10] border border-[#232936] rounded-md px-3 py-2 text-xs text-[#E2E8F0] focus:border-amber-500 focus:outline-none cursor-pointer"
-                >
-                  {ZONE_PRESETS.map((z) => (
-                    <option key={z.value} value={z.value}>
-                      {z.value === 0 ? `Native (${device.ledCount} LEDs)` : z.label}
-                    </option>
-                  ))}
-                </select>
+                <div className="flex items-center gap-2">
+                  <select
+                    id="razer-zones"
+                    value={
+                      device.razerOutputCount === device.ledCount
+                        ? 0
+                        : ZONE_PRESETS.some((z) => z.value === device.razerOutputCount)
+                          ? device.razerOutputCount
+                          : -1
+                    }
+                    onChange={(e) => {
+                      const val = Number(e.target.value);
+                      if (val === -1) return;
+                      onUpdateDevice({
+                        razerOutputCount: val === 0 ? device.ledCount : val,
+                      });
+                    }}
+                    className="flex-1 min-w-0 bg-[#0A0C10] border border-[#232936] rounded-md px-3 py-2 text-xs text-[#E2E8F0] focus:border-amber-500 focus:outline-none cursor-pointer"
+                  >
+                    {ZONE_PRESETS.map((z) => (
+                      <option key={z.value} value={z.value}>
+                        {z.value === 0 ? `Native (${device.ledCount} LEDs)` : z.label}
+                      </option>
+                    ))}
+                    {device.razerOutputCount !== device.ledCount &&
+                      !ZONE_PRESETS.some((z) => z.value === device.razerOutputCount) && (
+                        <option value={-1}>
+                          Custom ({device.razerOutputCount} segments)
+                        </option>
+                      )}
+                  </select>
+
+                  <input
+                    type="number"
+                    aria-label="Exact Razer segment count"
+                    min={1}
+                    max={255}
+                    step={1}
+                    value={segmentInput}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setSegmentInput(raw);
+                      const parsed = Number(raw);
+                      if (Number.isFinite(parsed) && parsed >= 1 && parsed <= 255) {
+                        applySegmentCount(parsed);
+                      }
+                    }}
+                    onBlur={() => {
+                      const parsed = Number(segmentInput);
+                      if (Number.isFinite(parsed) && parsed >= 1) {
+                        const clamped = Math.max(1, Math.min(255, Math.round(parsed)));
+                        setSegmentInput(String(clamped));
+                        applySegmentCount(clamped);
+                      } else {
+                        setSegmentInput(String(device.razerOutputCount));
+                      }
+                    }}
+                    className="w-20 shrink-0 bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-2.5 py-2 font-mono tabular-nums text-xs text-[#F8FAFC] text-right focus:outline-none"
+                    title="Type any exact Razer zone/segment count (1–255)"
+                  />
+                </div>
                 <p className="text-[11px] text-[#64748B] mt-1">
-                  If only part of your roofline lights up in Razer mode, try 10, 15, 20, or your kit&apos;s segment count (3 / 6 / 9).
+                  If only part of your light illuminates in Razer mode, enter its exact segment count (1–255) or try 10, 15, or 20.
                 </p>
               </div>
 

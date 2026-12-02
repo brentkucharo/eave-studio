@@ -712,10 +712,10 @@ function sanitizeDeviceConfig(rawDevice: unknown, fallback: DeviceConfig | null)
     ip: typeof d.ip === 'string' ? d.ip.trim().slice(0, 32) : fallback?.ip || '192.168.1.50',
     port: GOVEE_UDP_PORT,
     kitId: typeof d.kitId === 'string' ? d.kitId.slice(0, 32) : fallback?.kitId || 'h805b-100',
-    ledCount: Math.max(12, Math.min(200, Math.round(Number(d.ledCount) || 72))),
+    ledCount: Math.max(1, Math.min(255, Math.round(Number(d.ledCount) || 72))),
     razerOutputCount: Math.max(
       1,
-      Math.min(200, Math.round(Number(d.razerOutputCount) || 72))
+      Math.min(255, Math.round(Number(d.razerOutputCount) || 72))
     ),
     gradientMode: Boolean(d.gradientMode),
     fps: Math.max(5, Math.min(30, Math.round(Number(d.fps) || 20))),

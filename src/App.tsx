@@ -135,8 +135,8 @@ function loadSavedDevice(): DeviceConfig {
       ...DEFAULT_DEVICE,
       ...parsed,
       port: GOVEE_UDP_PORT,
-      ledCount: Math.max(12, Math.min(200, Number(parsed.ledCount) || 72)),
-      razerOutputCount: Math.max(1, Math.min(200, Number(parsed.razerOutputCount) || 72)),
+      ledCount: Math.max(1, Math.min(255, Number(parsed.ledCount) || 72)),
+      razerOutputCount: Math.max(1, Math.min(255, Number(parsed.razerOutputCount) || 72)),
       fps: Math.max(5, Math.min(30, Number(parsed.fps) || 20)),
     };
   } catch {
@@ -1759,7 +1759,16 @@ export default function App() {
 
   const selectedLayer = layers.find((l) => l.id === selectedLayerId) || layers[layers.length - 1];
   const currentKit = HARDWARE_KITS.find((k) => k.id === device.kitId);
-  const kitLabel = currentKit ? currentKit.label : `${device.ledCount} LEDs`;
+  const kitLabel =
+    device.kitId === 'custom'
+      ? `Custom Light (${device.ledCount} ${device.ledCount === 1 ? 'LED' : 'LEDs'}${
+          device.razerOutputCount !== device.ledCount
+            ? ` · ${device.razerOutputCount} segs`
+            : ''
+        })`
+      : currentKit
+        ? currentKit.label
+        : `${device.ledCount} LEDs`;
   const activeSceneName =
     allPresets.find((p) => p.id === activePresetId)?.name || 'Custom Layered Scene';
 
