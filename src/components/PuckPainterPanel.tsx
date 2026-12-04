@@ -1,6 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Eraser, MousePointer2, Paintbrush, Plus, Trash2 } from 'lucide-react';
-import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
+import { formatHsvCompact, sanitizeHexColor } from '../engine/colorHsv';
 import type { ColorSwatch } from '../types/lighting';
 import { GlobalPaletteBar } from './GlobalPaletteBar';
 import { HsvColorPopover } from './HsvColorPicker';
@@ -60,7 +60,7 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
   const [additiveSelect, setAdditiveSelect] = useState(false);
   const [selectedSet, setSelectedSet] = useState<Set<number>>(() => new Set());
   const [activeColor, setActiveColor] = useState<string>(() =>
-    normalizeHexToFullValue(brushColor || '#FFE4B5')
+    sanitizeHexColor(brushColor || '#FFE4B5')
   );
   const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
 
@@ -98,7 +98,7 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
 
   // Sync external brushColor changes
   useEffect(() => {
-    const norm = normalizeHexToFullValue(brushColor || '#FFE4B5');
+    const norm = sanitizeHexColor(brushColor || '#FFE4B5');
     if (norm.toLowerCase() !== activeColor.toLowerCase()) {
       setActiveColor(norm);
     }
@@ -145,7 +145,7 @@ export const PuckPainterPanel: React.FC<PuckPainterPanelProps> = ({
 
   const handlePickColor = useCallback(
     (hex: string) => {
-      const normalized = normalizeHexToFullValue(hex);
+      const normalized = sanitizeHexColor(hex);
       setActiveColor(normalized);
       onChangeBrushColor(normalized);
       if (selectedSet.size > 0) {

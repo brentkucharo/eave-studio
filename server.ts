@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import { normalizeHexToFullValue, normalizeLayerColors } from './src/engine/colorHsv.ts';
+import { normalizeLayerColors, sanitizeHexColor } from './src/engine/colorHsv.ts';
 import { LightingEngine } from './src/engine/effectsEngine.ts';
 import {
   buildBrightnessCommand,
@@ -135,7 +135,7 @@ function sanitizeColorPalette(raw: unknown): ColorSwatch[] | null {
     const obj = item as Record<string, unknown>;
     const rawHex = typeof obj.hex === 'string' ? obj.hex.trim() : '';
     if (!/^#[0-9a-fA-F]{6}$/.test(rawHex)) continue;
-    const hex = normalizeHexToFullValue(rawHex);
+    const hex = sanitizeHexColor(rawHex);
     const rawId = typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim().slice(0, 64) : `sw-${i}-${hex.slice(1)}`;
     const id = seenIds.has(rawId) ? `${rawId}-${i}` : rawId;
     seenIds.add(id);

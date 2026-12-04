@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { Check, Pencil, Plus, RotateCcw, X } from 'lucide-react';
-import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
+import { formatHsvCompact, sanitizeHexColor } from '../engine/colorHsv';
 import type { ColorSwatch } from '../types/lighting';
 import { HsvColorPopover } from './HsvColorPicker';
 
@@ -25,20 +25,20 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
 }) => {
   const [isAdding, setIsAdding] = useState(false);
   const [isEditing, setIsEditing] = useState(false);
-  const [draftHex, setDraftHex] = useState(() => normalizeHexToFullValue(activeHex || '#FFE4B5'));
+  const [draftHex, setDraftHex] = useState(() => sanitizeHexColor(activeHex || '#FFE4B5'));
   const [draftName, setDraftName] = useState('');
   const [pickerAnchor, setPickerAnchor] = useState<HTMLElement | null>(null);
 
   // Keep draft color synced to the current active color when opening the add form
   useEffect(() => {
     if (!isAdding && activeHex) {
-      setDraftHex(normalizeHexToFullValue(activeHex));
+      setDraftHex(sanitizeHexColor(activeHex));
     }
   }, [activeHex, isAdding]);
 
   const handleConfirmAdd = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = normalizeHexToFullValue(draftHex);
+    const cleaned = sanitizeHexColor(draftHex);
     onAddSwatch(cleaned, draftName.trim() || undefined);
     setDraftName('');
     setPickerAnchor(null);
@@ -46,7 +46,7 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
   };
 
   const handleOpenAdd = () => {
-    setDraftHex(normalizeHexToFullValue(activeHex || '#FFE4B5'));
+    setDraftHex(sanitizeHexColor(activeHex || '#FFE4B5'));
     setDraftName('');
     setPickerAnchor(null);
     setIsEditing(false);
@@ -120,7 +120,7 @@ export const GlobalPaletteBar: React.FC<GlobalPaletteBarProps> = ({
                     if (isEditing) {
                       onRemoveSwatch(sw.id);
                     } else {
-                      onSelectColor(normalizeHexToFullValue(sw.hex));
+                      onSelectColor(sanitizeHexColor(sw.hex));
                     }
                   }}
                   className={`relative w-6 h-6 rounded border transition-transform hover:scale-110 cursor-pointer flex items-center justify-center focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-amber-400 ${

@@ -31,17 +31,6 @@ export function hexToRgb(hex: string): RGB {
     }
   }
 
-  // Always enforce HSV V = 100% (max channel = 255) so colors translate at full LED headroom
-  const max = Math.max(r, g, b);
-  if (max <= 0) return { r: 255, g: 255, b: 255 };
-  if (max < 255) {
-    const scale = 255 / max;
-    return {
-      r: Math.round(r * scale),
-      g: Math.round(g * scale),
-      b: Math.round(b * scale),
-    };
-  }
   return { r, g, b };
 }
 

@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Radio, Repeat, SkipForward } from 'lucide-react';
+import { Check, Radio, Repeat, SkipForward } from 'lucide-react';
 import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
@@ -8,7 +8,7 @@ import { PresetsPanel } from './components/PresetsPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
 import { RooflinePreview } from './components/RooflinePreview';
 import { SchedulePanel } from './components/SchedulePanel';
-import { normalizeHexToFullValue, normalizeLayerColors } from './engine/colorHsv';
+import { normalizeLayerColors, sanitizeHexColor } from './engine/colorHsv';
 import {
   createLayer,
   EFFECT_DEFINITIONS,
@@ -184,7 +184,7 @@ function loadSavedPalette(): ColorSwatch[] {
           /^#[0-9a-fA-F]{6}$/.test(item.hex)
       )
       .map((item) => {
-        const hex = normalizeHexToFullValue(item.hex);
+        const hex = sanitizeHexColor(item.hex);
         return {
           id: item.id,
           name: typeof item.name === 'string' && item.name.trim() ? item.name.trim() : hex,
@@ -240,6 +240,8 @@ export default function App() {
     defaultPreset.layers[defaultPreset.layers.length - 1].id
   );
   const [activePresetId, setActivePresetId] = useState<string | null>(defaultPreset.id);
+  const [presetSavedFlash, setPresetSavedFlash] = useState<boolean>(false);
+  const presetSavedTimerRef = useRef<number | null>(null);
   const [comboStepIndex, setComboStepIndex] = useState<number>(0);
   const [comboLastSwitchAt, setComboLastSwitchAt] = useState<number>(() => Date.now());
   const [isDraftMode, setIsDraftMode] = useState<boolean>(true);
@@ -480,7 +482,7 @@ export default function App() {
               setColorPalette(
                 data.state.colorPalette.map((sw: ColorSwatch) => ({
                   ...sw,
-                  hex: normalizeHexToFullValue(sw.hex),
+                  hex: sanitizeHexColor(sw.hex),
                 }))
               );
             }
@@ -1207,7 +1209,32 @@ export default function App() {
         ? `Saved changes to built-in preset "${updated.name}" (persisted across container updates).`
         : `Saved changes to preset "${updated.name}".`
     );
+
+    setPresetSavedFlash(true);
+    if (presetSavedTimerRef.current !== null) {
+      window.clearTimeout(presetSavedTimerRef.current);
+    }
+    presetSavedTimerRef.current = window.setTimeout(() => {
+      setPresetSavedFlash(false);
+      presetSavedTimerRef.current = null;
+    }, 2500);
   }, [activePresetId, activeComboSubPreset, allPresets, masterBrightness, layers]);
+
+  useEffect(() => {
+    setPresetSavedFlash(false);
+    if (presetSavedTimerRef.current !== null) {
+      window.clearTimeout(presetSavedTimerRef.current);
+      presetSavedTimerRef.current = null;
+    }
+  }, [activePresetId]);
+
+  useEffect(() => {
+    return () => {
+      if (presetSavedTimerRef.current !== null) {
+        window.clearTimeout(presetSavedTimerRef.current);
+      }
+    };
+  }, []);
 
   const handleResetBuiltinPreset = useCallback(
     (id: string) => {
@@ -1776,7 +1803,7 @@ export default function App() {
     (hex: string, name?: string) => {
       const cleaned = hex.trim().toUpperCase();
       if (!/^#[0-9A-F]{6}$/.test(cleaned)) return;
-      const normalized = normalizeHexToFullValue(cleaned);
+      const normalized = sanitizeHexColor(cleaned);
       const swatch: ColorSwatch = {
         id: `sw-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         name: name?.trim() ? name.trim().slice(0, 32) : normalized,
@@ -1905,10 +1932,21 @@ export default function App() {
                     <button
                       type="button"
                       onClick={handleSaveActivePresetChanges}
-                      className="px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
+                      className={`inline-flex items-center justify-center gap-1 min-w-[92px] px-2 py-0.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        presetSavedFlash
+                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                          : 'bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border-amber-500/30'
+                      }`}
                       title="Save current adjustments back to this preset"
                     >
-                      Save Changes
+                      {presetSavedFlash ? (
+                        <>
+                          <Check className="w-3 h-3" />
+                          <span>Saved</span>
+                        </>
+                      ) : (
+                        <span>Save Changes</span>
+                      )}
                     </button>
                   </>
                 )}

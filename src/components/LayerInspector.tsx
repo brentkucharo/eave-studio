@@ -1,6 +1,6 @@
 import React, { useEffect, useState } from 'react';
 import { ArrowLeftRight, RotateCcw, Sliders } from 'lucide-react';
-import { formatHsvCompact, normalizeHexToFullValue } from '../engine/colorHsv';
+import { formatHsvCompact, sanitizeHexColor } from '../engine/colorHsv';
 import { EFFECT_DEFINITIONS, EFFECT_LIST } from '../engine/effectsEngine';
 import type {
   BlendMode,
@@ -199,14 +199,11 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
             <div className="space-y-3 pt-1">
               <div className="flex items-center justify-between gap-2">
                 <span className="text-xs font-medium text-[#94A3B8]">LED Colors (HSV)</span>
-                <span className="font-mono tabular-nums text-[10px] text-[#64748B]">
-                  V locked 100%
-                </span>
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-1 gap-2">
                 {def.colors.map((colorSlot) => {
-                  const value = normalizeHexToFullValue(layer.params[colorSlot.key]);
+                  const value = sanitizeHexColor(layer.params[colorSlot.key]);
                   const isTargeted =
                     (def.colors.length > 1 && activeColorKey === colorSlot.key) ||
                     openColorPicker?.key === colorSlot.key;
@@ -278,10 +275,10 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
               <div className="pt-1">
                 <GlobalPaletteBar
                   palette={palette}
-                  activeHex={normalizeHexToFullValue(layer.params[activeColorKey])}
+                  activeHex={sanitizeHexColor(layer.params[activeColorKey])}
                   targetLabel={resolvedColorSlot ? `sets ${resolvedColorSlot.label}` : undefined}
                   onSelectColor={(hex) =>
-                    onUpdateParam(layer.id, activeColorKey, normalizeHexToFullValue(hex))
+                    onUpdateParam(layer.id, activeColorKey, sanitizeHexColor(hex))
                   }
                   onAddSwatch={onAddSwatch}
                   onRemoveSwatch={onRemoveSwatch}

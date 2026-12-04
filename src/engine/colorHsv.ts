@@ -114,6 +114,24 @@ export function hexToHsv(hex: string): HsvColor {
 }
 
 /**
+ * Sanitizes a hex color into canonical uppercase #RRGGBB while preserving its exact RGB / HSV Value.
+ */
+export function sanitizeHexColor(hex: string, fallback = '#FFE4B5'): string {
+  const clean = (hex || '').replace('#', '').trim();
+  if (/^[0-9a-fA-F]{3}$/.test(clean)) {
+    const expanded = clean
+      .split('')
+      .map((c) => c + c)
+      .join('');
+    return `#${expanded}`.toUpperCase();
+  }
+  if (/^[0-9a-fA-F]{6}$/.test(clean)) {
+    return `#${clean}`.toUpperCase();
+  }
+  return fallback;
+}
+
+/**
  * Normalizes any hex color to full LED Value (V = 100%), preserving Hue and Saturation.
  * Pure black (#000000, V=0) normalizes to pure white (#FFFFFF, S=0%, V=100%).
  */
@@ -135,28 +153,28 @@ export function normalizeLayerColors(layer: EffectLayer): EffectLayer {
   const rawPucks = layer.params.puckColors;
   let nextPucks = rawPucks;
   if (rawPucks && typeof rawPucks === 'object') {
-    const normalizedPucks: Record<string, string> = {};
+    const sanitizedPucks: Record<string, string> = {};
     for (const [key, val] of Object.entries(rawPucks)) {
       if (typeof val === 'string' && val.trim()) {
-        normalizedPucks[key] = normalizeHexToFullValue(val);
+        sanitizedPucks[key] = sanitizeHexColor(val);
       }
     }
-    nextPucks = normalizedPucks;
+    nextPucks = sanitizedPucks;
   }
 
   return {
     ...layer,
     params: {
       ...layer.params,
-      colorA: normalizeHexToFullValue(layer.params.colorA),
-      colorB: normalizeHexToFullValue(layer.params.colorB),
-      colorC: normalizeHexToFullValue(layer.params.colorC),
+      colorA: sanitizeHexColor(layer.params.colorA),
+      colorB: sanitizeHexColor(layer.params.colorB),
+      colorC: sanitizeHexColor(layer.params.colorC),
       puckColors: nextPucks,
     },
   };
 }
 
 export function formatHsvCompact(hex: string): string {
-  const { h, s } = hexToHsv(normalizeHexToFullValue(hex));
-  return `${h}° · ${s}%`;
+  const { h, s, v } = hexToHsv(sanitizeHexColor(hex));
+  return v < 100 ? `${h}° · ${s}% · ${v}%` : `${h}° · ${s}%`;
 }
