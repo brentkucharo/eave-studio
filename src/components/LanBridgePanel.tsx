@@ -7,20 +7,35 @@ import {
   Copy,
   Download,
   ExternalLink,
+  Plus,
   Power,
   Radio,
   RefreshCw,
   SlidersHorizontal,
   Terminal,
+  Trash2,
   Wifi,
 } from 'lucide-react';
 import { generateLocalBridgeScript } from '../engine/bridgeGenerator';
 import { isValidPrivateLanIp } from '../engine/goveeProtocol';
 import { HARDWARE_KITS } from '../engine/presets';
 import { generateStandaloneNodeScript } from '../engine/scriptExporter';
-import type { DeviceConfig, DiscoveredDevice, EffectLayer } from '../types/lighting';
+import type {
+  DeviceConfig,
+  DiscoveredDevice,
+  EffectLayer,
+  LightStrip,
+} from '../types/lighting';
 
 interface LanBridgePanelProps {
+  strips: LightStrip[];
+  selectedStripId: string;
+  stripStatuses: Record<string, { isStreaming: boolean; framesSent: number }>;
+  onSelectStrip: (stripId: string) => void;
+  onAddStrip: (initial?: { name?: string; ip?: string; sku?: string }) => void;
+  onRenameStrip: (stripId: string, name: string) => void;
+  onDeleteStrip: (stripId: string) => void;
+  onToggleStripStream: (stripId: string) => void;
   device: DeviceConfig;
   onUpdateDevice: (patch: Partial<DeviceConfig>) => void;
   isStreaming: boolean;
@@ -64,6 +79,14 @@ const ZONE_PRESETS = [
 const CUSTOM_LED_QUICK_COUNTS = [10, 15, 20, 30, 50, 60, 100, 150];
 
 export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
+  strips,
+  selectedStripId,
+  stripStatuses,
+  onSelectStrip,
+  onAddStrip,
+  onRenameStrip,
+  onDeleteStrip,
+  onToggleStripStream,
   device,
   onUpdateDevice,
   isStreaming,
@@ -98,14 +121,16 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
   const ipValid = isValidPrivateLanIp(device.ip);
   const needsBridge = isCloudHosted && !bridgeConnected;
   const isCustomKit = device.kitId === 'custom';
+  const selectedStrip = strips.find((s) => s.id === selectedStripId) || strips[0];
+  const activeStreamingCount = strips.filter((s) => Boolean(stripStatuses[s.id]?.isStreaming)).length;
 
   useEffect(() => {
     setLedInput(String(device.ledCount));
-  }, [device.ledCount]);
+  }, [device.ledCount, selectedStripId]);
 
   useEffect(() => {
     setSegmentInput(String(device.razerOutputCount));
-  }, [device.razerOutputCount]);
+  }, [device.razerOutputCount, selectedStripId]);
 
   const handleKitSelect = (kitId: string) => {
     if (kitId === 'custom') {
@@ -319,27 +344,170 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
         )}
       </section>
 
+      {/* Configured Light Strips Manager */}
+      <section className="border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[#1D222E]">
+          <div>
+            <h2 className="text-base font-semibold text-[#F8FAFC]">
+              Light Strips
+            </h2>
+            <p className="text-xs text-[#64748B] mt-0.5">
+              {strips.length} {strips.length === 1 ? 'strip' : 'strips'} configured
+              {activeStreamingCount > 0 ? ` · ${activeStreamingCount} streaming live` : ''} · Switch strips anytime without interrupting other streams.
+            </p>
+          </div>
+          <button
+            type="button"
+            disabled={strips.length >= 16}
+            onClick={() => onAddStrip()}
+            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+          >
+            <Plus className="w-3.5 h-3.5" />
+            <span>Add Light Strip</span>
+          </button>
+        </div>
+
+        <div className="divide-y divide-[#1A1F2B]">
+          {strips.map((strip) => {
+            const isSelected = strip.id === selectedStripId;
+            const st = stripStatuses[strip.id];
+            const stripLive = Boolean(st?.isStreaming);
+            const stripFrames = st?.framesSent ?? 0;
+            const stripIpOk = isValidPrivateLanIp(strip.device.ip);
+
+            return (
+              <div
+                key={strip.id}
+                onClick={() => onSelectStrip(strip.id)}
+                className={`flex flex-wrap items-center justify-between gap-3 px-5 py-3 transition-colors cursor-pointer ${
+                  isSelected
+                    ? 'bg-[#171D2B] border-l-2 border-l-amber-500'
+                    : 'bg-[#0D1017] hover:bg-[#131824] border-l-2 border-l-transparent'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className={`text-sm font-semibold truncate ${
+                        isSelected ? 'text-[#F8FAFC]' : 'text-[#CBD5E1]'
+                      }`}
+                    >
+                      {strip.name}
+                    </span>
+                    {isSelected && (
+                      <span className="text-[11px] font-medium text-amber-400 whitespace-nowrap">
+                        Editing
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 mt-0.5 text-xs font-mono tabular-nums text-[#64748B]">
+                    <span className={stripIpOk ? 'text-[#94A3B8]' : 'text-rose-400'}>
+                      {strip.device.ip || 'No IP'}
+                    </span>
+                    <span>·</span>
+                    <span>{strip.device.ledCount} LEDs</span>
+                    {strip.device.razerOutputCount !== strip.device.ledCount && (
+                      <>
+                        <span>·</span>
+                        <span>{strip.device.razerOutputCount} zones</span>
+                      </>
+                    )}
+                    <span>·</span>
+                    <span>{strip.device.fps} FPS</span>
+                  </div>
+                </div>
+
+                <div
+                  className="flex items-center gap-3 shrink-0"
+                  onClick={(e) => e.stopPropagation()}
+                >
+                  <span
+                    className={`text-xs font-mono tabular-nums whitespace-nowrap ${
+                      stripLive ? 'text-emerald-400' : 'text-[#64748B]'
+                    }`}
+                  >
+                    {stripLive ? `Live · ${stripFrames}` : 'Standby'}
+                  </span>
+
+                  <button
+                    type="button"
+                    disabled={!stripIpOk}
+                    onClick={() => onToggleStripStream(strip.id)}
+                    className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap disabled:opacity-40 cursor-pointer ${
+                      stripLive
+                        ? 'bg-rose-600/90 hover:bg-rose-500 text-white'
+                        : 'bg-[#1B2130] hover:bg-[#232B3E] text-[#E2E8F0] border border-[#2B3447]'
+                    }`}
+                  >
+                    <Radio className="w-3 h-3" />
+                    <span>{stripLive ? 'Stop' : 'Stream'}</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    disabled={strips.length <= 1}
+                    onClick={() => onDeleteStrip(strip.id)}
+                    aria-label={`Remove ${strip.name}`}
+                    title={
+                      strips.length <= 1
+                        ? 'At least one light strip is required'
+                        : `Remove ${strip.name}`
+                    }
+                    className="p-1.5 rounded-md text-[#64748B] hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-25 disabled:cursor-not-allowed transition-colors cursor-pointer"
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </section>
+
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-6">
         {/* Device & LAN UDP Configuration (7 cols) */}
         <section className="lg:col-span-7 border border-[#202634] bg-[#11151E] rounded-lg overflow-hidden">
           <div className="flex items-center justify-between gap-4 px-5 py-3.5 border-b border-[#1D222E]">
-            <div>
-              <h2 className="text-base font-semibold text-[#F8FAFC]">
-                Govee Razer LAN Connection
+            <div className="min-w-0">
+              <h2 className="text-base font-semibold text-[#F8FAFC] truncate">
+                Govee Razer LAN Connection · {selectedStrip?.name || 'Light Strip'}
               </h2>
               <p className="text-xs text-[#64748B] mt-0.5">
                 Streams Base64-encoded <span className="font-mono text-[#94A3B8]">0xB0</span> RGB frames over UDP port 4003.
               </p>
             </div>
-            <span className="text-xs font-mono tabular-nums text-[#94A3B8]">
+            <span
+              className={`text-xs font-mono tabular-nums whitespace-nowrap shrink-0 ${
+                isStreaming ? 'text-emerald-400' : 'text-[#94A3B8]'
+              }`}
+            >
               {isStreaming ? `Live · ${framesSent} frames` : 'Standby'}
             </span>
           </div>
 
           <div className="p-5 space-y-6">
-            {/* Device IP, Test IP & Scan */}
+            {/* Strip Name, Device IP, Test IP & Scan */}
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5 items-end">
-              <div className="sm:col-span-5">
+              <div className="sm:col-span-4">
+                <label htmlFor="strip-name" className="block text-xs font-medium text-[#94A3B8] mb-1.5">
+                  Light Strip Name
+                </label>
+                <input
+                  id="strip-name"
+                  type="text"
+                  maxLength={48}
+                  value={selectedStrip?.name || ''}
+                  onChange={(e) => {
+                    if (selectedStrip) {
+                      onRenameStrip(selectedStrip.id, e.target.value);
+                    }
+                  }}
+                  placeholder="Front Roofline"
+                  className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-3 py-2 text-sm text-[#F8FAFC] focus:outline-none"
+                />
+              </div>
+
+              <div className="sm:col-span-4">
                 <label htmlFor="govee-ip" className="block text-xs font-medium text-[#94A3B8] mb-1.5">
                   Device Local IPv4 Address
                 </label>
@@ -357,27 +525,27 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
                 />
               </div>
 
-              <div className="sm:col-span-3">
+              <div className="sm:col-span-2">
                 <button
                   type="button"
                   disabled={!ipValid || isTestingIp}
                   onClick={() => onTestDeviceStatus()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#F1F5F9] border border-[#2B3447] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#F1F5F9] border border-[#2B3447] disabled:opacity-40 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <Activity className={`w-3.5 h-3.5 ${isTestingIp ? 'animate-pulse text-amber-400' : 'text-amber-400'}`} />
                   <span>{isTestingIp ? 'Testing…' : 'Test IP'}</span>
                 </button>
               </div>
 
-              <div className="sm:col-span-4">
+              <div className="sm:col-span-2">
                 <button
                   type="button"
                   disabled={isScanning}
                   onClick={() => onDiscoverDevices()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#F1F5F9] border border-[#2B3447] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-2.5 py-2 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#F1F5F9] border border-[#2B3447] disabled:opacity-50 transition-colors whitespace-nowrap cursor-pointer"
                 >
                   <RefreshCw className={`w-3.5 h-3.5 ${isScanning ? 'animate-spin text-amber-400' : ''}`} />
-                  <span>{isScanning ? 'Scanning…' : 'Scan Local LAN'}</span>
+                  <span>{isScanning ? 'Scan…' : 'Scan'}</span>
                 </button>
               </div>
             </div>
@@ -409,23 +577,49 @@ export const LanBridgePanel: React.FC<LanBridgePanelProps> = ({
             {/* Discovered Devices List */}
             {discoveredDevices.length > 0 && (
               <div className="border border-[#1E2430] bg-[#0D1017] rounded-md divide-y divide-[#1A1F2B]">
-                {discoveredDevices.map((d) => (
-                  <div key={d.ip} className="flex items-center justify-between px-3.5 py-2.5 text-xs">
-                    <div className="flex items-center gap-2.5">
-                      <Wifi className="w-3.5 h-3.5 text-emerald-400" />
-                      <span className="font-mono text-[#F1F5F9]">{d.ip}</span>
-                      <span className="text-[#64748B]">·</span>
-                      <span className="text-[#94A3B8]">{d.sku}</span>
+                {discoveredDevices.map((d) => {
+                  const assignedStrip = strips.find((s) => s.device.ip === d.ip);
+                  return (
+                    <div key={d.ip} className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <Wifi className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+                        <span className="font-mono text-[#F1F5F9]">{d.ip}</span>
+                        <span className="text-[#64748B]">·</span>
+                        <span className="text-[#94A3B8] truncate">{d.sku}</span>
+                        {assignedStrip && (
+                          <>
+                            <span className="text-[#64748B]">·</span>
+                            <span className="text-emerald-400/90 truncate">{assignedStrip.name}</span>
+                          </>
+                        )}
+                      </div>
+                      <div className="flex items-center gap-2 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => onUpdateDevice({ ip: d.ip })}
+                          className="px-2.5 py-1 text-xs font-medium rounded bg-[#1D2434] hover:bg-[#263044] text-amber-300 cursor-pointer whitespace-nowrap"
+                        >
+                          Use IP
+                        </button>
+                        <button
+                          type="button"
+                          disabled={strips.length >= 16}
+                          onClick={() =>
+                            onAddStrip({
+                              name: d.sku && d.sku !== 'Govee Device' ? d.sku : undefined,
+                              ip: d.ip,
+                              sku: d.sku,
+                            })
+                          }
+                          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded bg-[#151B28] hover:bg-[#212A3E] text-[#E2E8F0] border border-[#2B3447] disabled:opacity-40 cursor-pointer whitespace-nowrap"
+                        >
+                          <Plus className="w-3 h-3 text-amber-400" />
+                          <span>Add as Strip</span>
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => onUpdateDevice({ ip: d.ip })}
-                      className="px-2.5 py-1 text-xs font-medium rounded bg-[#1D2434] hover:bg-[#263044] text-amber-300 cursor-pointer"
-                    >
-                      Use IP
-                    </button>
-                  </div>
-                ))}
+                  );
+                })}
               </div>
             )}
 

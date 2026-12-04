@@ -104,6 +104,29 @@ export interface DeviceConfig {
   reverseOrder: boolean;
 }
 
+export interface LightStrip {
+  id: string;
+  name: string;
+  device: DeviceConfig;
+  layers: EffectLayer[];
+  masterBrightness: number;
+  activePresetId: string | null;
+  comboStepIndex?: number;
+  isStreaming?: boolean;
+}
+
+export interface StripRuntimeStatus {
+  id: string;
+  name: string;
+  ip: string;
+  isStreaming: boolean;
+  framesSent: number;
+  comboStepIndex: number;
+  activePresetId: string | null;
+  activePresetName: string;
+  activeRuleName: string | null;
+}
+
 export interface DiscoveredDevice {
   ip: string;
   device: string;
@@ -189,6 +212,7 @@ export interface ScheduleRule {
   fixedTime: string; // "HH:MM" 24-hour local time
   action: ScheduleActionType;
   presetId: string; // 'current' or preset ID
+  targetStripIds?: string[]; // empty or undefined = all configured light strips
 }
 
 export interface SolarBrightnessConfig {

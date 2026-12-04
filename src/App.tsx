@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, Radio, Repeat, SkipForward } from 'lucide-react';
+import { Check, ChevronDown, Radio, Repeat, SkipForward } from 'lucide-react';
 import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
@@ -44,20 +44,27 @@ import type {
   EffectLayer,
   EffectParams,
   EffectType,
+  LightStrip,
   PacketSnapshot,
   PreviewMode,
   RGB,
   ScenePreset,
   ScheduleConfig,
   ScheduleRule,
+  StripRuntimeStatus,
 } from './types/lighting';
 
 type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
+type LightSubTab = 'studio' | 'presets';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
+const STORAGE_STRIPS_KEY = 'eave-studio:light-strips:v2';
+const STORAGE_SELECTED_STRIP_KEY = 'eave-studio:selected-strip-id:v2';
 const STORAGE_CUSTOM_PRESETS_KEY = 'eave-studio:custom-presets:v1';
 const STORAGE_SCHEDULE_KEY = 'eave-studio:schedule-config:v1';
 const STORAGE_PALETTE_KEY = 'eave-studio:color-palette:v1';
+
+const DEFAULT_STRIP_ID = 'strip-main';
 
 const DEFAULT_SCHEDULE: ScheduleConfig = {
   enabled: false,
@@ -77,6 +84,7 @@ const DEFAULT_SCHEDULE: ScheduleConfig = {
       fixedTime: '18:00',
       action: 'start_scene',
       presetId: 'starlight-eave-twinkle',
+      targetStripIds: [],
     },
     {
       id: 'rule-night-off',
@@ -88,6 +96,7 @@ const DEFAULT_SCHEDULE: ScheduleConfig = {
       fixedTime: '23:00',
       action: 'turn_off',
       presetId: 'current',
+      targetStripIds: [],
     },
   ],
   solarBrightness: { ...DEFAULT_SOLAR_BRIGHTNESS },
@@ -135,22 +144,120 @@ function resolveComboPresets(combo: ScenePreset, all: ScenePreset[]): ScenePrese
   return resolved;
 }
 
-function loadSavedDevice(): DeviceConfig {
+function sanitizeClientDevice(raw: unknown): DeviceConfig {
+  if (!raw || typeof raw !== 'object') return { ...DEFAULT_DEVICE };
+  const parsed = raw as Partial<DeviceConfig>;
+  return {
+    ...DEFAULT_DEVICE,
+    ...parsed,
+    ip: typeof parsed.ip === 'string' ? parsed.ip : DEFAULT_DEVICE.ip,
+    port: GOVEE_UDP_PORT,
+    kitId: typeof parsed.kitId === 'string' && parsed.kitId ? parsed.kitId : DEFAULT_DEVICE.kitId,
+    ledCount: Math.max(1, Math.min(255, Math.round(Number(parsed.ledCount) || 72))),
+    razerOutputCount: Math.max(
+      1,
+      Math.min(255, Math.round(Number(parsed.razerOutputCount) || 72))
+    ),
+    gradientMode:
+      typeof parsed.gradientMode === 'boolean' ? parsed.gradientMode : DEFAULT_DEVICE.gradientMode,
+    fps: Math.max(5, Math.min(30, Math.round(Number(parsed.fps) || 20))),
+    reverseOrder: Boolean(parsed.reverseOrder),
+  };
+}
+
+function loadLegacyDevice(): DeviceConfig {
   try {
     const raw = localStorage.getItem(STORAGE_DEVICE_KEY);
-    if (!raw) return DEFAULT_DEVICE;
-    const parsed = JSON.parse(raw);
-    return {
-      ...DEFAULT_DEVICE,
-      ...parsed,
-      port: GOVEE_UDP_PORT,
-      ledCount: Math.max(1, Math.min(255, Number(parsed.ledCount) || 72)),
-      razerOutputCount: Math.max(1, Math.min(255, Number(parsed.razerOutputCount) || 72)),
-      fps: Math.max(5, Math.min(30, Number(parsed.fps) || 20)),
-    };
+    if (!raw) return { ...DEFAULT_DEVICE };
+    return sanitizeClientDevice(JSON.parse(raw));
   } catch {
-    return DEFAULT_DEVICE;
+    return { ...DEFAULT_DEVICE };
   }
+}
+
+function createInitialStrip(overrides?: Partial<LightStrip>): LightStrip {
+  const defaultPreset = BUILTIN_PRESETS[0];
+  return {
+    id: overrides?.id || DEFAULT_STRIP_ID,
+    name: overrides?.name || 'Main Roofline',
+    device: sanitizeClientDevice(overrides?.device || DEFAULT_DEVICE),
+    layers:
+      Array.isArray(overrides?.layers) && overrides.layers.length > 0
+        ? cloneLayers(overrides.layers)
+        : cloneLayers(defaultPreset.layers),
+    masterBrightness:
+      typeof overrides?.masterBrightness === 'number'
+        ? Math.max(5, Math.min(100, Math.round(overrides.masterBrightness)))
+        : defaultPreset.masterBrightness,
+    activePresetId:
+      typeof overrides?.activePresetId === 'string' || overrides?.activePresetId === null
+        ? overrides.activePresetId
+        : defaultPreset.id,
+    comboStepIndex:
+      typeof overrides?.comboStepIndex === 'number' && Number.isFinite(overrides.comboStepIndex)
+        ? Math.max(0, Math.floor(overrides.comboStepIndex))
+        : 0,
+    isStreaming: Boolean(overrides?.isStreaming),
+  };
+}
+
+function loadSavedStrips(): LightStrip[] {
+  try {
+    const raw = localStorage.getItem(STORAGE_STRIPS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        const result: LightStrip[] = [];
+        const seen = new Set<string>();
+        for (let i = 0; i < parsed.length && result.length < 16; i++) {
+          const item = parsed[i];
+          if (!item || typeof item !== 'object') continue;
+          const id =
+            typeof item.id === 'string' && item.id.trim()
+              ? item.id.trim()
+              : i === 0
+                ? DEFAULT_STRIP_ID
+                : `strip-${i + 1}`;
+          if (seen.has(id)) continue;
+          seen.add(id);
+          result.push(
+            createInitialStrip({
+              ...item,
+              id,
+              name:
+                typeof item.name === 'string' && item.name.trim()
+                  ? item.name.trim().slice(0, 48)
+                  : i === 0
+                    ? 'Main Roofline'
+                    : `Light Strip ${i + 1}`,
+            })
+          );
+        }
+        if (result.length > 0) return result;
+      }
+    }
+  } catch {
+    // fall through to migration
+  }
+  return [
+    createInitialStrip({
+      id: DEFAULT_STRIP_ID,
+      name: 'Main Roofline',
+      device: loadLegacyDevice(),
+    }),
+  ];
+}
+
+function loadInitialSelectedStripId(initialStrips: LightStrip[]): string {
+  try {
+    const saved = localStorage.getItem(STORAGE_SELECTED_STRIP_KEY);
+    if (saved && initialStrips.some((s) => s.id === saved)) {
+      return saved;
+    }
+  } catch {
+    // ignore
+  }
+  return initialStrips[0]?.id || DEFAULT_STRIP_ID;
 }
 
 function loadCustomPresets(): ScenePreset[] {
@@ -216,7 +323,10 @@ function loadSavedSchedule(): ScheduleConfig {
           latitude: Number(parsed.location.latitude),
           longitude: Number(parsed.location.longitude),
         },
-        rules: parsed.rules,
+        rules: parsed.rules.map((r: ScheduleRule) => ({
+          ...r,
+          targetStripIds: Array.isArray(r.targetStripIds) ? r.targetStripIds : [],
+        })),
         solarBrightness: normalizeSolarBrightness(parsed.solarBrightness),
       };
     }
@@ -226,57 +336,56 @@ function loadSavedSchedule(): ScheduleConfig {
   }
 }
 
+function matchHardwareKitBySku(sku?: string): { kitId: string; ledCount: number; razerOutputCount: number } | null {
+  if (!sku) return null;
+  const upper = sku.toUpperCase();
+  const match = HARDWARE_KITS.find((k) => upper.includes(k.model.toUpperCase()));
+  if (!match) return null;
+  return {
+    kitId: match.id,
+    ledCount: match.ledCount,
+    razerOutputCount: match.defaultRazerZones,
+  };
+}
+
 export default function App() {
-  const defaultPreset = BUILTIN_PRESETS[0];
+  const [initialStrips] = useState<LightStrip[]>(() => loadSavedStrips());
+  const [strips, setStrips] = useState<LightStrip[]>(initialStrips);
+  const [selectedStripId, setSelectedStripId] = useState<string>(() =>
+    loadInitialSelectedStripId(initialStrips)
+  );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
+  const [lastLightSubTab, setLastLightSubTab] = useState<LightSubTab>('studio');
   const [previewMode, setPreviewMode] = useState<PreviewMode>('house');
   const [isPlaying, setIsPlaying] = useState(true);
-  const [masterBrightness, setMasterBrightness] = useState<number>(defaultPreset.masterBrightness);
 
-  // Effect layers (default: Starlight Eave Twinkle — Warm Base + Random Twinkle on top)
-  const [layers, setLayers] = useState<EffectLayer[]>(() => cloneLayers(defaultPreset.layers));
-  const [selectedLayerId, setSelectedLayerId] = useState<string>(
-    defaultPreset.layers[defaultPreset.layers.length - 1].id
+  const [selectedLayerByStrip, setSelectedLayerByStrip] = useState<Record<string, string>>(() => {
+    const map: Record<string, string> = {};
+    for (const s of initialStrips) {
+      map[s.id] = s.layers[s.layers.length - 1]?.id || '';
+    }
+    return map;
+  });
+  const [stripDraftModes, setStripDraftModes] = useState<Record<string, boolean>>({});
+  const [stripStatuses, setStripStatuses] = useState<
+    Record<string, { isStreaming: boolean; framesSent: number }>
+  >({});
+  const [comboLastSwitchAtByStrip, setComboLastSwitchAtByStrip] = useState<Record<string, number>>(
+    () => {
+      const now = Date.now();
+      const map: Record<string, number> = {};
+      for (const s of initialStrips) {
+        map[s.id] = now;
+      }
+      return map;
+    }
   );
-  const [activePresetId, setActivePresetId] = useState<string | null>(defaultPreset.id);
+
   const [presetSavedFlash, setPresetSavedFlash] = useState<boolean>(false);
   const presetSavedTimerRef = useRef<number | null>(null);
-  const [comboStepIndex, setComboStepIndex] = useState<number>(0);
-  const [comboLastSwitchAt, setComboLastSwitchAt] = useState<number>(() => Date.now());
-  const [isDraftMode, setIsDraftMode] = useState<boolean>(true);
   const [customPresets, setCustomPresets] = useState<ScenePreset[]>(loadCustomPresets);
   const [colorPalette, setColorPalette] = useState<ColorSwatch[]>(loadSavedPalette);
-
-  const allPresets = useMemo(
-    () => mergePresetsWithBuiltins(BUILTIN_PRESETS, customPresets),
-    [customPresets]
-  );
-
-  const overriddenBuiltinIds = useMemo(
-    () => new Set(customPresets.filter((p) => BUILTIN_PRESET_IDS.has(p.id)).map((p) => p.id)),
-    [customPresets]
-  );
-
-  const activePreset = useMemo(
-    () => (activePresetId ? allPresets.find((p) => p.id === activePresetId) || null : null),
-    [activePresetId, allPresets]
-  );
-
-  const activeComboSteps = useMemo(
-    () => (activePreset && isComboPreset(activePreset) ? resolveComboPresets(activePreset, allPresets) : []),
-    [activePreset, allPresets]
-  );
-
-  const activeComboSubPreset = useMemo(
-    () =>
-      activeComboSteps.length > 0
-        ? activeComboSteps[comboStepIndex % activeComboSteps.length]
-        : null,
-    [activeComboSteps, comboStepIndex]
-  );
-
-  const activePresetName = activePreset ? activePreset.name : undefined;
   const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
   const [solarClockMs, setSolarClockMs] = useState<number>(() => Date.now());
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
@@ -288,9 +397,7 @@ export default function App() {
   const skipNextLiveSyncRef = useRef(false);
   const triggeredBrowserKeysRef = useRef<Set<string>>(new Set());
 
-  // Hardware & LAN output state
-  const [device, setDevice] = useState<DeviceConfig>(loadSavedDevice);
-  const [isStreaming, setIsStreaming] = useState(false);
+  // Hardware & LAN diagnostics state
   const [isScanning, setIsScanning] = useState(false);
   const [isTestingIp, setIsTestingIp] = useState(false);
   const [discoveredDevices, setDiscoveredDevices] = useState<DiscoveredDevice[]>([]);
@@ -299,7 +406,6 @@ export default function App() {
     reachable: boolean;
     message: string;
   } | null>(null);
-  const [framesSent, setFramesSent] = useState(0);
   const [latestPacket, setLatestPacket] = useState<PacketSnapshot | null>(null);
   const [packetLog, setPacketLog] = useState<PacketSnapshot[]>([]);
 
@@ -321,16 +427,160 @@ export default function App() {
   const bridgeConnectedRef = useRef(false);
   const bridgeUrlRef = useRef(BRIDGE_CANDIDATES[0]);
 
-  // Engine & live color buffer refs (60fps zero-re-render path)
-  const engineRef = useRef<LightingEngine>(new LightingEngine());
+  // Derived active strip state
+  const selectedStrip = useMemo(
+    () => strips.find((s) => s.id === selectedStripId) || strips[0],
+    [strips, selectedStripId]
+  );
+
+  const device = selectedStrip.device;
+  const layers = selectedStrip.layers;
+  const masterBrightness = selectedStrip.masterBrightness;
+  const activePresetId = selectedStrip.activePresetId;
+  const comboStepIndex = selectedStrip.comboStepIndex ?? 0;
+  const comboLastSwitchAt = comboLastSwitchAtByStrip[selectedStrip.id] ?? Date.now();
+  const isDraftMode = stripDraftModes[selectedStrip.id] ?? true;
+  const selectedStripStatus = stripStatuses[selectedStrip.id];
+  const isStreaming = Boolean(selectedStripStatus?.isStreaming);
+  const framesSent = selectedStripStatus?.framesSent ?? 0;
+  const selectedLayerId =
+    selectedLayerByStrip[selectedStrip.id] || layers[layers.length - 1]?.id || '';
+
+  const activeStreamingCount = useMemo(
+    () => strips.filter((s) => Boolean(stripStatuses[s.id]?.isStreaming)).length,
+    [strips, stripStatuses]
+  );
+
+  const allPresets = useMemo(
+    () => mergePresetsWithBuiltins(BUILTIN_PRESETS, customPresets),
+    [customPresets]
+  );
+
+  const overriddenBuiltinIds = useMemo(
+    () => new Set(customPresets.filter((p) => BUILTIN_PRESET_IDS.has(p.id)).map((p) => p.id)),
+    [customPresets]
+  );
+
+  const activePreset = useMemo(
+    () => (activePresetId ? allPresets.find((p) => p.id === activePresetId) || null : null),
+    [activePresetId, allPresets]
+  );
+
+  const activeComboSteps = useMemo(
+    () =>
+      activePreset && isComboPreset(activePreset)
+        ? resolveComboPresets(activePreset, allPresets)
+        : [],
+    [activePreset, allPresets]
+  );
+
+  const activeComboSubPreset = useMemo(
+    () =>
+      activeComboSteps.length > 0
+        ? activeComboSteps[comboStepIndex % activeComboSteps.length]
+        : null,
+    [activeComboSteps, comboStepIndex]
+  );
+
+  const activePresetName = activePreset ? activePreset.name : undefined;
+
+  // Per-strip engine & live color buffer refs (60fps zero-re-render path)
+  const enginesMapRef = useRef<Map<string, LightingEngine>>(new Map());
+  const colorsMapRef = useRef<Map<string, RGB[]>>(new Map());
+  const inFlightByStripRef = useRef<Map<string, boolean>>(new Map());
   const colorsRef = useRef<RGB[]>(
     Array.from({ length: DEFAULT_DEVICE.ledCount }, () => ({ r: 0, g: 0, b: 0 }))
   );
-  const layersRef = useRef(layers);
-  const brightnessRef = useRef(masterBrightness);
-  const deviceRef = useRef(device);
+
+  const getEngineForStrip = useCallback((stripId: string): LightingEngine => {
+    let eng = enginesMapRef.current.get(stripId);
+    if (!eng) {
+      eng = new LightingEngine();
+      enginesMapRef.current.set(stripId, eng);
+    }
+    return eng;
+  }, []);
+
+  const stripsRef = useRef(strips);
+  const selectedStripIdRef = useRef(selectedStrip.id);
+  const stripStatusesRef = useRef(stripStatuses);
+  const stripDraftModesRef = useRef(stripDraftModes);
   const isPlayingRef = useRef(isPlaying);
-  const inFlightFrameRef = useRef(false);
+  const isCloudHostedRef = useRef(isCloudHosted);
+  const solarBrightnessActiveRef = useRef(false);
+  const solarBrightnessValueRef = useRef(100);
+
+  const isSolarBrightnessActive = Boolean(schedule.solarBrightness?.enabled);
+
+  useEffect(() => {
+    if (!isSolarBrightnessActive) return;
+    setSolarClockMs(Date.now());
+    const timer = window.setInterval(() => setSolarClockMs(Date.now()), 15000);
+    return () => window.clearInterval(timer);
+  }, [isSolarBrightnessActive]);
+
+  const solarBrightnessState = useMemo(
+    () =>
+      calculateSolarBrightness(
+        new Date(solarClockMs),
+        schedule.location,
+        schedule.solarBrightness
+      ),
+    [solarClockMs, schedule.location, schedule.solarBrightness]
+  );
+
+  const effectiveBrightness = isSolarBrightnessActive
+    ? solarBrightnessState.brightness
+    : masterBrightness;
+
+  useEffect(() => {
+    stripsRef.current = strips;
+    try {
+      localStorage.setItem(STORAGE_STRIPS_KEY, JSON.stringify(strips));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [strips]);
+
+  useEffect(() => {
+    selectedStripIdRef.current = selectedStrip.id;
+    try {
+      localStorage.setItem(STORAGE_SELECTED_STRIP_KEY, selectedStrip.id);
+    } catch {
+      // ignore
+    }
+    const cached = colorsMapRef.current.get(selectedStrip.id);
+    if (cached && cached.length === selectedStrip.device.ledCount) {
+      colorsRef.current = cached;
+    } else {
+      colorsRef.current = Array.from({ length: selectedStrip.device.ledCount }, () => ({
+        r: 0,
+        g: 0,
+        b: 0,
+      }));
+    }
+  }, [selectedStrip.id, selectedStrip.device.ledCount]);
+
+  useEffect(() => {
+    stripStatusesRef.current = stripStatuses;
+  }, [stripStatuses]);
+
+  useEffect(() => {
+    stripDraftModesRef.current = stripDraftModes;
+  }, [stripDraftModes]);
+
+  useEffect(() => {
+    isPlayingRef.current = isPlaying;
+  }, [isPlaying]);
+
+  useEffect(() => {
+    isCloudHostedRef.current = isCloudHosted;
+  }, [isCloudHosted]);
+
+  useEffect(() => {
+    solarBrightnessActiveRef.current = isSolarBrightnessActive;
+    solarBrightnessValueRef.current = solarBrightnessState.brightness;
+  }, [isSolarBrightnessActive, solarBrightnessState.brightness]);
 
   useEffect(() => {
     bridgeConnectedRef.current = bridgeConnected;
@@ -339,6 +589,160 @@ export default function App() {
   useEffect(() => {
     bridgeUrlRef.current = bridgeUrl;
   }, [bridgeUrl]);
+
+  // Scoped strip updaters
+  const updateStripById = useCallback(
+    (stripId: string, updater: (prev: LightStrip) => LightStrip) => {
+      setStrips((prev) => prev.map((s) => (s.id === stripId ? updater(s) : s)));
+    },
+    []
+  );
+
+  const updateSelectedStrip = useCallback(
+    (updater: (prev: LightStrip) => LightStrip) => {
+      const targetId = selectedStripIdRef.current;
+      setStrips((prev) => prev.map((s) => (s.id === targetId ? updater(s) : s)));
+    },
+    []
+  );
+
+  const setLayers = useCallback(
+    (updater: EffectLayer[] | ((prev: EffectLayer[]) => EffectLayer[])) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        layers: typeof updater === 'function' ? updater(s.layers) : updater,
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const setDevice = useCallback(
+    (patch: Partial<DeviceConfig>) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        device: { ...s.device, ...patch },
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const setMasterBrightness = useCallback(
+    (value: number) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        masterBrightness: value,
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const setActivePresetId = useCallback(
+    (value: string | null) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        activePresetId: value,
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const setComboStepIndex = useCallback(
+    (value: number) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        comboStepIndex: value,
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const setSelectedLayerId = useCallback((layerId: string) => {
+    const sid = selectedStripIdRef.current;
+    setSelectedLayerByStrip((prev) => ({ ...prev, [sid]: layerId }));
+  }, []);
+
+  const applyServerStripStatuses = useCallback(
+    (rawStatuses: Record<string, StripRuntimeStatus> | undefined | null) => {
+      if (!rawStatuses || typeof rawStatuses !== 'object') return;
+      setStripStatuses((prev) => {
+        const next = { ...prev };
+        for (const [id, st] of Object.entries(rawStatuses)) {
+          if (!st || typeof st !== 'object') continue;
+          next[id] = {
+            isStreaming: Boolean(st.isStreaming),
+            framesSent: typeof st.framesSent === 'number' ? st.framesSent : 0,
+          };
+        }
+        return next;
+      });
+    },
+    []
+  );
+
+  const handleSelectStrip = useCallback((stripId: string) => {
+    if (stripId === selectedStripIdRef.current) return;
+    // Prevent live-sync from firing solely because the selected strip switched
+    skipNextLiveSyncRef.current = true;
+    setSelectedStripId(stripId);
+    setIpStatusResult(null);
+    setLastError(null);
+  }, []);
+
+  const handleAddStrip = useCallback(
+    (initial?: { name?: string; ip?: string; sku?: string }) => {
+      const currentCount = stripsRef.current.length;
+      if (currentCount >= 16) return;
+
+      const skuKit = matchHardwareKitBySku(initial?.sku);
+      const nextNum = currentCount + 1;
+      const newId = `strip-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const defaultPreset = BUILTIN_PRESETS[0];
+
+      const newStrip = createInitialStrip({
+        id: newId,
+        name: initial?.name?.trim()
+          ? initial.name.trim().slice(0, 48)
+          : `Light Strip ${nextNum}`,
+        device: {
+          ...DEFAULT_DEVICE,
+          ip: initial?.ip?.trim() || '',
+          ...(skuKit || {}),
+        },
+        layers: cloneLayers(defaultPreset.layers),
+        masterBrightness: defaultPreset.masterBrightness,
+        activePresetId: defaultPreset.id,
+        comboStepIndex: 0,
+        isStreaming: false,
+      });
+
+      skipNextLiveSyncRef.current = true;
+      setStrips((prev) => [...prev, newStrip]);
+      setSelectedStripId(newStrip.id);
+      setSelectedLayerByStrip((prev) => ({
+        ...prev,
+        [newStrip.id]: newStrip.layers[newStrip.layers.length - 1]?.id || '',
+      }));
+      setStripDraftModes((prev) => ({ ...prev, [newStrip.id]: true }));
+      setStripStatuses((prev) => ({
+        ...prev,
+        [newStrip.id]: { isStreaming: false, framesSent: 0 },
+      }));
+      setComboLastSwitchAtByStrip((prev) => ({ ...prev, [newStrip.id]: Date.now() }));
+      setIpStatusResult(null);
+      setLastError(null);
+    },
+    []
+  );
+
+  const handleRenameStrip = useCallback(
+    (stripId: string, name: string) => {
+      updateStripById(stripId, (s) => ({
+        ...s,
+        name: name.slice(0, 48),
+      }));
+    },
+    [updateStripById]
+  );
 
   const checkLocalBridge = useCallback(
     async (quiet = false): Promise<boolean> => {
@@ -410,11 +814,8 @@ export default function App() {
         if (typeof data?.headlessStreaming === 'boolean') {
           setHeadlessStreaming(data.headlessStreaming);
         }
-        if (!data?.isCloudHosted && typeof data?.isStreaming === 'boolean') {
-          setIsStreaming(data.isStreaming);
-          if (typeof data?.framesSent === 'number') {
-            setFramesSent(data.framesSent);
-          }
+        if (!data?.isCloudHosted && data?.stripStatuses) {
+          applyServerStripStatuses(data.stripStatuses);
         }
       })
       .catch(() => {});
@@ -426,14 +827,11 @@ export default function App() {
           const cloud = Boolean(data.isCloudHosted);
           setIsCloudHosted(cloud);
           setHeadlessStreaming(Boolean(data.headlessStreaming));
-          if (!cloud) {
-            setIsStreaming(Boolean(data.isStreaming));
-            if (typeof data.framesSent === 'number') {
-              setFramesSent(data.framesSent);
-            }
+          if (!cloud && data.stripStatuses) {
+            applyServerStripStatuses(data.stripStatuses);
           }
 
-          // Merge server custom presets with any browser-local custom presets so presets are globally available
+          // Merge server custom presets with any browser-local custom presets
           const serverPresets: ScenePreset[] = Array.isArray(data.state?.customPresets)
             ? data.state.customPresets
             : [];
@@ -446,38 +844,71 @@ export default function App() {
               byId.set(p.id, p);
             }
           }
-          const mergedPresets = Array.from(byId.values());
-          setCustomPresets(mergedPresets);
+          setCustomPresets(Array.from(byId.values()));
 
           if (data.persisted && data.state) {
             if (data.state.schedule) {
               setSchedule({
                 ...data.state.schedule,
+                rules: Array.isArray(data.state.schedule.rules)
+                  ? data.state.schedule.rules.map((r: ScheduleRule) => ({
+                      ...r,
+                      targetStripIds: Array.isArray(r.targetStripIds) ? r.targetStripIds : [],
+                    }))
+                  : [],
                 solarBrightness: normalizeSolarBrightness(data.state.schedule.solarBrightness),
               });
             }
-            if (data.state.device) {
-              setDevice((prev) => ({ ...prev, ...data.state.device }));
-            }
-            if (Array.isArray(data.state.layers) && data.state.layers.length > 0) {
-              const hydratedLayers = cloneLayers(data.state.layers);
-              setLayers(hydratedLayers);
-              setSelectedLayerId(
-                hydratedLayers[hydratedLayers.length - 1]?.id || ''
+
+            if (Array.isArray(data.state.strips) && data.state.strips.length > 0) {
+              const hydratedStrips: LightStrip[] = data.state.strips.map(
+                (s: LightStrip, idx: number) =>
+                  createInitialStrip({
+                    ...s,
+                    id: s.id || (idx === 0 ? DEFAULT_STRIP_ID : `strip-${idx + 1}`),
+                    name: s.name || (idx === 0 ? 'Main Roofline' : `Light Strip ${idx + 1}`),
+                  })
               );
+              skipNextLiveSyncRef.current = true;
+              setStrips(hydratedStrips);
+              const nextSelected =
+                typeof data.state.selectedStripId === 'string' &&
+                hydratedStrips.some((s) => s.id === data.state.selectedStripId)
+                  ? data.state.selectedStripId
+                  : hydratedStrips[0].id;
+              setSelectedStripId(nextSelected);
+              setSelectedLayerByStrip((prev) => {
+                const next = { ...prev };
+                for (const s of hydratedStrips) {
+                  if (!next[s.id] || !s.layers.some((l) => l.id === next[s.id])) {
+                    next[s.id] = s.layers[s.layers.length - 1]?.id || '';
+                  }
+                }
+                return next;
+              });
+            } else if (data.state.device) {
+              // Legacy server state fallback
+              const hydratedStrip = createInitialStrip({
+                id: DEFAULT_STRIP_ID,
+                name: 'Main Roofline',
+                device: data.state.device,
+                layers:
+                  Array.isArray(data.state.layers) && data.state.layers.length > 0
+                    ? data.state.layers
+                    : undefined,
+                masterBrightness: data.state.masterBrightness,
+                activePresetId: data.state.activePresetId,
+                comboStepIndex: typeof data.comboStepIndex === 'number' ? data.comboStepIndex : 0,
+              });
+              skipNextLiveSyncRef.current = true;
+              setStrips([hydratedStrip]);
+              setSelectedStripId(hydratedStrip.id);
+              setSelectedLayerByStrip({
+                [hydratedStrip.id]:
+                  hydratedStrip.layers[hydratedStrip.layers.length - 1]?.id || '',
+              });
             }
-            if (typeof data.state.masterBrightness === 'number') {
-              setMasterBrightness(data.state.masterBrightness);
-            }
-            if (
-              typeof data.state.activePresetId === 'string' ||
-              data.state.activePresetId === null
-            ) {
-              setActivePresetId(data.state.activePresetId);
-            }
-            if (typeof data.comboStepIndex === 'number') {
-              setComboStepIndex(data.comboStepIndex);
-            }
+
             if (Array.isArray(data.state.colorPalette)) {
               setColorPalette(
                 data.state.colorPalette.map((sw: ColorSwatch) => ({
@@ -496,9 +927,9 @@ export default function App() {
       });
 
     checkLocalBridge(true);
-  }, [checkLocalBridge]);
+  }, [checkLocalBridge, applyServerStripStatuses]);
 
-  // In Docker / Local server mode, poll server health every 1.5s to keep live streaming status & frame counter synced
+  // In Docker / Local server mode, poll server health every 1.5s to keep ALL strips' live streaming status & frame counts synced
   useEffect(() => {
     if (isCloudHosted || bridgeConnected) return;
     const timer = window.setInterval(() => {
@@ -507,16 +938,15 @@ export default function App() {
         .then((data) => {
           if (data?.ok && !data.isCloudHosted) {
             setHeadlessStreaming(Boolean(data.headlessStreaming));
-            setIsStreaming(Boolean(data.isStreaming));
-            if (typeof data.framesSent === 'number') {
-              setFramesSent(data.framesSent);
+            if (data.stripStatuses) {
+              applyServerStripStatuses(data.stripStatuses);
             }
           }
         })
         .catch(() => {});
     }, 1500);
     return () => window.clearInterval(timer);
-  }, [isCloudHosted, bridgeConnected]);
+  }, [isCloudHosted, bridgeConnected, applyServerStripStatuses]);
 
   // While on LAN Output tab and bridge not yet connected in cloud mode, poll softly so it auto-connects when started
   useEffect(() => {
@@ -533,55 +963,11 @@ export default function App() {
       : `/api/govee/${route}`;
   }, []);
 
-  const isSolarBrightnessActive = Boolean(schedule.solarBrightness?.enabled);
-
-  useEffect(() => {
-    if (!isSolarBrightnessActive) return;
-    setSolarClockMs(Date.now());
-    const timer = window.setInterval(() => setSolarClockMs(Date.now()), 15000);
-    return () => window.clearInterval(timer);
-  }, [isSolarBrightnessActive]);
-
-  const solarBrightnessState = useMemo(
-    () =>
-      calculateSolarBrightness(
-        new Date(solarClockMs),
-        schedule.location,
-        schedule.solarBrightness
-      ),
-    [solarClockMs, schedule.location, schedule.solarBrightness]
-  );
-
-  const effectiveBrightness = isSolarBrightnessActive
-    ? solarBrightnessState.brightness
-    : masterBrightness;
-
-  useEffect(() => {
-    layersRef.current = layers;
-  }, [layers]);
-
-  useEffect(() => {
-    brightnessRef.current = effectiveBrightness;
-  }, [effectiveBrightness]);
-
-  useEffect(() => {
-    deviceRef.current = device;
-    try {
-      localStorage.setItem(STORAGE_DEVICE_KEY, JSON.stringify(device));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [device]);
-
-  useEffect(() => {
-    isPlayingRef.current = isPlaying;
-  }, [isPlaying]);
-
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_CUSTOM_PRESETS_KEY, JSON.stringify(customPresets));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [customPresets]);
 
@@ -589,7 +975,7 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_SCHEDULE_KEY, JSON.stringify(schedule));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [schedule]);
 
@@ -597,11 +983,23 @@ export default function App() {
     try {
       localStorage.setItem(STORAGE_PALETTE_KEY, JSON.stringify(colorPalette));
     } catch {
-      // ignore storage quota errors
+      // ignore
     }
   }, [colorPalette]);
 
-  // Debounced sync of non-live metadata (schedule, device, presets, global palette) to server — always safe in Draft Mode
+  // Stable serialized signature for non-live strip metadata (id, name, device) so live layer edits don't trigger metadata sync
+  const stripsMetaPayload = useMemo(
+    () =>
+      strips.map((s) => ({
+        id: s.id,
+        name: s.name,
+        device: s.device,
+      })),
+    [strips]
+  );
+  const stripsMetaKey = useMemo(() => JSON.stringify(stripsMetaPayload), [stripsMetaPayload]);
+
+  // Debounced sync of global metadata (schedule, strips list/devices, selectedStripId, presets, palette) — always safe in Draft Mode
   useEffect(() => {
     if (!serverHydrated) return;
     const timer = window.setTimeout(() => {
@@ -610,7 +1008,8 @@ export default function App() {
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           schedule,
-          device,
+          stripsMeta: stripsMetaPayload,
+          selectedStripId,
           customPresets,
           colorPalette,
         }),
@@ -620,14 +1019,18 @@ export default function App() {
           if (data?.ok) {
             setServerSyncedAt(data.updatedAt || Date.now());
             setHeadlessStreaming(Boolean(data.headlessStreaming));
+            if (!isCloudHostedRef.current && !bridgeConnectedRef.current && data.stripStatuses) {
+              applyServerStripStatuses(data.stripStatuses);
+            }
           }
         })
         .catch(() => {});
     }, 400);
     return () => window.clearTimeout(timer);
-  }, [serverHydrated, schedule, device, customPresets, colorPalette]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [serverHydrated, schedule, stripsMetaKey, selectedStripId, customPresets, colorPalette]);
 
-  // Debounced sync of live scene state (layers, brightness, active preset/combo) ONLY when Live Sync is enabled (!isDraftMode)
+  // Debounced sync of selected strip's live scene state ONLY when Live Sync is enabled (!isDraftMode)
   useEffect(() => {
     if (skipNextLiveSyncRef.current) {
       skipNextLiveSyncRef.current = false;
@@ -635,11 +1038,13 @@ export default function App() {
     }
     if (!serverHydrated || isDraftMode) return;
     const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 350;
+    const stripId = selectedStrip.id;
     const timer = window.setTimeout(() => {
       fetch('/api/schedule/sync', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
+          stripId,
           layers,
           masterBrightness,
           activePresetId,
@@ -659,6 +1064,7 @@ export default function App() {
   }, [
     serverHydrated,
     isDraftMode,
+    selectedStrip.id,
     layers,
     masterBrightness,
     activePresetId,
@@ -669,7 +1075,7 @@ export default function App() {
     recallNonce,
   ]);
 
-  // 60fps simulation engine loop
+  // 60fps simulation engine loop — steps selected strip AND all background streaming strips independently
   useEffect(() => {
     let rafId = 0;
     let lastTs = performance.now();
@@ -678,13 +1084,25 @@ export default function App() {
       const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
       lastTs = now;
 
-      if (isPlayingRef.current) {
-        colorsRef.current = engineRef.current.step(
-          dt,
-          deviceRef.current.ledCount,
-          layersRef.current,
-          brightnessRef.current
-        );
+      const allStrips = stripsRef.current;
+      const activeId = selectedStripIdRef.current;
+      const statuses = stripStatusesRef.current;
+      const useBrowserBridge = isCloudHostedRef.current || bridgeConnectedRef.current;
+      const solarOn = solarBrightnessActiveRef.current;
+      const solarVal = solarBrightnessValueRef.current;
+
+      for (const strip of allStrips) {
+        const isSelected = strip.id === activeId;
+        const isBgBridgeStreaming = !isSelected && useBrowserBridge && Boolean(statuses[strip.id]?.isStreaming);
+        if ((isSelected && isPlayingRef.current) || isBgBridgeStreaming) {
+          const eng = getEngineForStrip(strip.id);
+          const br = solarOn ? solarVal : strip.masterBrightness;
+          const frame = eng.step(dt, strip.device.ledCount, strip.layers, br);
+          colorsMapRef.current.set(strip.id, frame);
+          if (isSelected) {
+            colorsRef.current = frame;
+          }
+        }
       }
 
       rafId = requestAnimationFrame(tick);
@@ -692,14 +1110,18 @@ export default function App() {
 
     rafId = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(rafId);
-  }, []);
+  }, [getEngineForStrip]);
 
-  // Build live packet preview periodically when Protocol tab is active
+  // Build live packet preview periodically when Protocol tab is active (for selected strip)
   useEffect(() => {
     if (activeTab !== 'protocol') return;
 
     const refreshSnapshot = () => {
-      const dev = deviceRef.current;
+      const current =
+        stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
+        stripsRef.current[0];
+      if (!current) return;
+      const dev = current.device;
       const resampled = resampleLedArray(
         colorsRef.current,
         dev.razerOutputCount,
@@ -733,9 +1155,9 @@ export default function App() {
     setPacketLog((prev) => [entry, ...prev].slice(0, 40));
   }, []);
 
-  const sendRazerMode = useCallback(
-    async (enabled: boolean) => {
-      const dev = deviceRef.current;
+  const sendRazerModeForStrip = useCallback(
+    async (strip: LightStrip, enabled: boolean) => {
+      const dev = strip.device;
       if (!isValidPrivateLanIp(dev.ip)) {
         setLastError('Enter a valid private LAN IP address before sending commands.');
         return;
@@ -748,11 +1170,14 @@ export default function App() {
         const res = await fetch(getApiEndpoint('razer-mode'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ip: dev.ip, enabled }),
+          body: JSON.stringify({ ip: dev.ip, enabled, stripId: strip.id }),
         });
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to send Razer handshake');
+        }
+        if (data.stripStatuses && !bridgeConnectedRef.current) {
+          applyServerStripStatuses(data.stripStatuses);
         }
         appendLog({
           timestamp: Date.now(),
@@ -769,12 +1194,23 @@ export default function App() {
         setLastError(err instanceof Error ? err.message : 'LAN command failed');
       }
     },
-    [appendLog, getApiEndpoint]
+    [appendLog, getApiEndpoint, applyServerStripStatuses]
   );
 
-  const sendPower = useCallback(
-    async (on: boolean) => {
-      const dev = deviceRef.current;
+  const sendRazerMode = useCallback(
+    async (enabled: boolean) => {
+      const current =
+        stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
+        stripsRef.current[0];
+      if (!current) return;
+      await sendRazerModeForStrip(current, enabled);
+    },
+    [sendRazerModeForStrip]
+  );
+
+  const sendPowerForStrip = useCallback(
+    async (strip: LightStrip, on: boolean) => {
+      const dev = strip.device;
       if (!isValidPrivateLanIp(dev.ip)) {
         setLastError('Enter a valid private LAN IP address first.');
         return;
@@ -784,11 +1220,14 @@ export default function App() {
         const res = await fetch(getApiEndpoint('power'), {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ip: dev.ip, on }),
+          body: JSON.stringify({ ip: dev.ip, on, stripId: strip.id }),
         });
         const data = await res.json();
         if (!res.ok) {
           throw new Error(data.error || 'Failed to toggle device power');
+        }
+        if (data.stripStatuses && !bridgeConnectedRef.current) {
+          applyServerStripStatuses(data.stripStatuses);
         }
         appendLog({
           timestamp: Date.now(),
@@ -805,11 +1244,26 @@ export default function App() {
         setLastError(err instanceof Error ? err.message : 'Power command failed');
       }
     },
-    [appendLog, getApiEndpoint]
+    [appendLog, getApiEndpoint, applyServerStripStatuses]
+  );
+
+  const sendPower = useCallback(
+    async (on: boolean) => {
+      const current =
+        stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
+        stripsRef.current[0];
+      if (!current) return;
+      await sendPowerForStrip(current, on);
+    },
+    [sendPowerForStrip]
   );
 
   const testDeviceStatus = useCallback(async () => {
-    const dev = deviceRef.current;
+    const current =
+      stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
+      stripsRef.current[0];
+    if (!current) return;
+    const dev = current.device;
     if (!isValidPrivateLanIp(dev.ip)) {
       setIpStatusResult({
         reachable: false,
@@ -863,75 +1317,205 @@ export default function App() {
     }
   }, [getApiEndpoint, isCloudHosted]);
 
-  // Browser-side UDP streaming loop ONLY when using Cloud Run + Local LAN Bridge.
-  // In Docker / Local server mode (!isCloudHosted && !bridgeConnected), the Node server streams continuously in the background!
+  // Independent multi-strip browser-side UDP streaming loops ONLY when using Cloud Run + Local LAN Bridge.
+  // Non-selected streaming strips continue streaming uninterrupted when switching strips!
+  const bridgeStreamingKey = useMemo(() => {
+    if (!isCloudHosted && !bridgeConnected) return '';
+    return strips
+      .filter((s) => {
+        const live = Boolean(stripStatuses[s.id]?.isStreaming);
+        if (!live) return false;
+        // Selected strip respects its draft mode toggle; background strips always continue streaming
+        const isSelected = s.id === selectedStrip.id;
+        const draft = stripDraftModes[s.id] ?? true;
+        return !isSelected || !draft;
+      })
+      .map((s) => `${s.id}:${s.device.fps}`)
+      .join('|');
+  }, [isCloudHosted, bridgeConnected, strips, stripStatuses, selectedStrip.id, stripDraftModes]);
+
   useEffect(() => {
-    if (!isStreaming || isDraftMode) return;
-    if (!isCloudHosted && !bridgeConnected) return;
-
+    if (!bridgeStreamingKey) return;
     let cancelled = false;
-    const intervalMs = Math.max(33, Math.round(1000 / device.fps));
+    const timers: number[] = [];
 
-    const timer = window.setInterval(async () => {
-      if (cancelled || inFlightFrameRef.current) return;
-      const dev = deviceRef.current;
-      if (!isValidPrivateLanIp(dev.ip)) {
-        setIsStreaming(false);
-        return;
-      }
+    const activePairs = bridgeStreamingKey.split('|').filter(Boolean);
+    for (const pair of activePairs) {
+      const [stripId, fpsStr] = pair.split(':');
+      const fps = Math.max(5, Math.min(30, Number(fpsStr) || 20));
+      const intervalMs = Math.max(33, Math.round(1000 / fps));
 
-      const resampled = resampleLedArray(
-        colorsRef.current,
-        dev.razerOutputCount,
-        dev.reverseOrder
-      );
-      const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
-
-      inFlightFrameRef.current = true;
-      try {
-        const res = await fetch(getApiEndpoint('frame'), {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            ip: dev.ip,
-            colors: compactRgb,
-            gradient: dev.gradientMode,
-          }),
-        });
-        if (!res.ok) {
-          const data = await res.json().catch(() => ({}));
-          setLastError(data.error || 'UDP frame transmission failed.');
-        } else {
-          setFramesSent((n) => n + 1);
+      const timer = window.setInterval(async () => {
+        if (cancelled || inFlightByStripRef.current.get(stripId)) return;
+        const strip = stripsRef.current.find((s) => s.id === stripId);
+        if (!strip) return;
+        const dev = strip.device;
+        if (!isValidPrivateLanIp(dev.ip)) {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [stripId]: { isStreaming: false, framesSent: prev[stripId]?.framesSent ?? 0 },
+          }));
+          return;
         }
-      } catch (err) {
-        if (bridgeConnectedRef.current) setBridgeConnected(false);
-        setLastError(err instanceof Error ? err.message : 'Network error sending frame');
-      } finally {
-        inFlightFrameRef.current = false;
-      }
-    }, intervalMs);
+
+        const buf = colorsMapRef.current.get(stripId);
+        if (!buf || buf.length === 0) return;
+
+        const resampled = resampleLedArray(buf, dev.razerOutputCount, dev.reverseOrder);
+        const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
+
+        inFlightByStripRef.current.set(stripId, true);
+        try {
+          const res = await fetch(getApiEndpoint('frame'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              ip: dev.ip,
+              colors: compactRgb,
+              gradient: dev.gradientMode,
+            }),
+          });
+          if (!res.ok) {
+            const data = await res.json().catch(() => ({}));
+            setLastError(data.error || 'UDP frame transmission failed.');
+          } else {
+            setStripStatuses((prev) => ({
+              ...prev,
+              [stripId]: {
+                isStreaming: true,
+                framesSent: (prev[stripId]?.framesSent ?? 0) + 1,
+              },
+            }));
+          }
+        } catch (err) {
+          if (bridgeConnectedRef.current) setBridgeConnected(false);
+          setLastError(err instanceof Error ? err.message : 'Network error sending frame');
+        } finally {
+          inFlightByStripRef.current.set(stripId, false);
+        }
+      }, intervalMs);
+
+      timers.push(timer);
+    }
 
     return () => {
       cancelled = true;
-      window.clearInterval(timer);
+      for (const t of timers) {
+        window.clearInterval(t);
+      }
     };
-  }, [isStreaming, isDraftMode, isCloudHosted, bridgeConnected, device.fps, getApiEndpoint]);
+  }, [bridgeStreamingKey, getApiEndpoint]);
 
-  const handleToggleStream = useCallback(async () => {
-    const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+  const handleToggleStripStream = useCallback(
+    async (stripId: string) => {
+      const strip = stripsRef.current.find((s) => s.id === stripId);
+      if (!strip) return;
 
-    if (isStreaming) {
-      setIsStreaming(false);
+      const currentlyStreaming = Boolean(stripStatusesRef.current[strip.id]?.isStreaming);
+      const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+
+      if (currentlyStreaming) {
+        setStripStatuses((prev) => ({
+          ...prev,
+          [strip.id]: { isStreaming: false, framesSent: prev[strip.id]?.framesSent ?? 0 },
+        }));
+
+        if (useServerSideStream) {
+          try {
+            const res = await fetch('/api/govee/stream/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ stripId: strip.id }),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (typeof data.headlessStreaming === 'boolean') {
+              setHeadlessStreaming(data.headlessStreaming);
+            }
+            if (data.stripStatuses) {
+              applyServerStripStatuses(data.stripStatuses);
+            }
+            const packet = buildRazerEnablePacket(false);
+            const { pt, json } = wrapRazerCommand(packet);
+            appendLog({
+              timestamp: Date.now(),
+              command: 'disable',
+              hexPreview: bytesToHex(packet),
+              base64Pt: pt,
+              jsonPayload: json,
+              byteLength: packet.length,
+              ledCount: 0,
+              checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
+            });
+          } catch (err) {
+            setLastError(err instanceof Error ? err.message : 'Failed to stop server stream');
+          }
+        } else {
+          await sendRazerModeForStrip(strip, false);
+        }
+        return;
+      }
+
+      // Starting stream for this specific strip (other strips continue uninterrupted!)
+      if (isCloudHosted && !bridgeConnectedRef.current) {
+        const connected = await checkLocalBridge(true);
+        if (!connected) {
+          setActiveTab('lan');
+          setLastError(
+            'Cloud Run cannot reach your home Wi-Fi directly. Download and run govee-lan-bridge.mjs on your computer to stream live from this browser.'
+          );
+          return;
+        }
+      }
+
+      if (!isValidPrivateLanIp(strip.device.ip)) {
+        handleSelectStrip(strip.id);
+        setActiveTab('lan');
+        setLastError(
+          `Configure a valid private LAN IPv4 address for "${strip.name}" (e.g. 192.168.1.50) to stream.`
+        );
+        return;
+      }
+
+      setLastError(null);
+      setStripStatuses((prev) => ({
+        ...prev,
+        [strip.id]: { isStreaming: false, framesSent: 0 },
+      }));
+
       if (useServerSideStream) {
-        setHeadlessStreaming(false);
         try {
-          await fetch('/api/govee/stream/stop', { method: 'POST' });
-          const packet = buildRazerEnablePacket(false);
+          const res = await fetch('/api/govee/stream/start', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              stripId: strip.id,
+              stripName: strip.name,
+              device: strip.device,
+              layers: strip.layers,
+              masterBrightness: strip.masterBrightness,
+              activePresetId: strip.activePresetId,
+              comboStepIndex: strip.comboStepIndex ?? 0,
+              label: 'Live Server Stream',
+            }),
+          });
+          const data = await res.json();
+          if (!res.ok) {
+            throw new Error(data.error || 'Failed to start server-side LAN stream');
+          }
+          setHeadlessStreaming(Boolean(data.headlessStreaming ?? true));
+          if (data.stripStatuses) {
+            applyServerStripStatuses(data.stripStatuses);
+          } else {
+            setStripStatuses((prev) => ({
+              ...prev,
+              [strip.id]: { isStreaming: true, framesSent: 0 },
+            }));
+          }
+          const packet = buildRazerEnablePacket(true);
           const { pt, json } = wrapRazerCommand(packet);
           appendLog({
             timestamp: Date.now(),
-            command: 'disable',
+            command: 'enable',
             hexPreview: bytesToHex(packet),
             base64Pt: pt,
             jsonPayload: json,
@@ -940,83 +1524,62 @@ export default function App() {
             checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
           });
         } catch (err) {
-          setLastError(err instanceof Error ? err.message : 'Failed to stop server stream');
+          setLastError(err instanceof Error ? err.message : 'Failed to start server stream');
         }
       } else {
-        await sendRazerMode(false);
+        await sendRazerModeForStrip(strip, true);
+        // Ensure Cloud+Bridge strip starts actively streaming immediately
+        setStripDraftModes((prev) => ({ ...prev, [strip.id]: false }));
+        setStripStatuses((prev) => ({
+          ...prev,
+          [strip.id]: { isStreaming: true, framesSent: 0 },
+        }));
       }
-      return;
-    }
+    },
+    [
+      isCloudHosted,
+      checkLocalBridge,
+      handleSelectStrip,
+      sendRazerModeForStrip,
+      applyServerStripStatuses,
+      appendLog,
+    ]
+  );
 
-    // Starting stream
-    if (isCloudHosted && !bridgeConnectedRef.current) {
-      const connected = await checkLocalBridge(true);
-      if (!connected) {
-        setActiveTab('lan');
-        setLastError(
-          'Cloud Run cannot reach your home Wi-Fi directly. Download and run govee-lan-bridge.mjs on your computer to stream live from this browser.'
-        );
-        return;
+  const handleToggleStream = useCallback(() => {
+    void handleToggleStripStream(selectedStripIdRef.current);
+  }, [handleToggleStripStream]);
+
+  const handleDeleteStrip = useCallback(
+    async (stripId: string) => {
+      const current = stripsRef.current;
+      if (current.length <= 1) return;
+
+      const target = current.find((s) => s.id === stripId);
+      if (target && stripStatusesRef.current[stripId]?.isStreaming) {
+        await handleToggleStripStream(stripId);
       }
-    }
 
-    if (!isValidPrivateLanIp(deviceRef.current.ip)) {
-      setActiveTab('lan');
-      setLastError('Configure a valid private LAN IPv4 address (e.g. 192.168.1.50) to stream.');
-      return;
-    }
+      const remaining = current.filter((s) => s.id !== stripId);
+      if (remaining.length === 0) return;
 
-    setLastError(null);
-    setFramesSent(0);
+      enginesMapRef.current.delete(stripId);
+      colorsMapRef.current.delete(stripId);
+      inFlightByStripRef.current.delete(stripId);
 
-    if (!isCloudHosted && !bridgeConnectedRef.current) {
-      // Start continuous 24/7 server-side streaming in Docker / Local mode
-      try {
-        const res = await fetch('/api/govee/stream/start', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            device: deviceRef.current,
-            layers: layersRef.current,
-            masterBrightness,
-            activePresetId,
-            label: 'Live Server Stream',
-          }),
-        });
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || 'Failed to start server-side LAN stream');
-        }
-        setIsStreaming(true);
-        setHeadlessStreaming(true);
-        const packet = buildRazerEnablePacket(true);
-        const { pt, json } = wrapRazerCommand(packet);
-        appendLog({
-          timestamp: Date.now(),
-          command: 'enable',
-          hexPreview: bytesToHex(packet),
-          base64Pt: pt,
-          jsonPayload: json,
-          byteLength: packet.length,
-          ledCount: 0,
-          checksumHex: packet[packet.length - 1].toString(16).toUpperCase().padStart(2, '0'),
-        });
-      } catch (err) {
-        setLastError(err instanceof Error ? err.message : 'Failed to start server stream');
+      skipNextLiveSyncRef.current = true;
+      setStrips(remaining);
+      if (selectedStripIdRef.current === stripId) {
+        setSelectedStripId(remaining[0].id);
       }
-    } else {
-      await sendRazerMode(true);
-      setIsStreaming(true);
-    }
-  }, [
-    isStreaming,
-    sendRazerMode,
-    isCloudHosted,
-    checkLocalBridge,
-    activePresetId,
-    masterBrightness,
-    appendLog,
-  ]);
+      setStripStatuses((prev) => {
+        const next = { ...prev };
+        delete next[stripId];
+        return next;
+      });
+    },
+    [handleToggleStripStream]
+  );
 
   const handleDiscoverDevices = useCallback(async (): Promise<DiscoveredDevice[]> => {
     if (isCloudHosted && !bridgeConnectedRef.current) {
@@ -1051,7 +1614,7 @@ export default function App() {
     }
   }, [getApiEndpoint, isCloudHosted, checkLocalBridge]);
 
-  // Layer mutation handlers
+  // Layer mutation handlers (scoped to currently selected light strip)
   const handleAddLayer = (type: EffectType) => {
     const newLayer = createLayer(type);
     setLayers((prev) => [...prev, newLayer]);
@@ -1122,8 +1685,6 @@ export default function App() {
   };
 
   const handleMoveLayer = (id: string, direction: 'up' | 'down') => {
-    // Remember: in render order, index 0 is Base and last index is Top.
-    // Moving "up" visually means moving toward the end of the array!
     setLayers((prev) => {
       const idx = prev.findIndex((l) => l.id === id);
       if (idx === -1) return prev;
@@ -1172,7 +1733,6 @@ export default function App() {
   const handleSaveActivePresetChanges = useCallback(() => {
     if (!activePresetId) return;
     const existing = allPresets.find((p) => p.id === activePresetId);
-    // If a combo preset is active, save edits to the currently playing sub-preset (never clobber comboPresetIds)
     const targetPreset =
       existing && isComboPreset(existing) ? activeComboSubPreset : existing;
     if (!targetPreset) return;
@@ -1226,7 +1786,7 @@ export default function App() {
       window.clearTimeout(presetSavedTimerRef.current);
       presetSavedTimerRef.current = null;
     }
-  }, [activePresetId]);
+  }, [activePresetId, selectedStrip.id]);
 
   useEffect(() => {
     return () => {
@@ -1248,7 +1808,7 @@ export default function App() {
         setLayers(freshLayers);
         setMasterBrightness(stock.masterBrightness);
         setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
-        engineRef.current.reset();
+        getEngineForStrip(selectedStripIdRef.current).reset();
       }
 
       fetch(`/api/presets/${encodeURIComponent(id)}`, {
@@ -1264,88 +1824,135 @@ export default function App() {
 
       setLastExecutedNote(`Reset built-in preset "${stock.name}" back to factory defaults.`);
     },
-    [activePresetId]
+    [activePresetId, setLayers, setMasterBrightness, setSelectedLayerId, getEngineForStrip]
   );
 
-  const handleRecallLive = useCallback(async (enterLiveSync = true) => {
-    setIsRecallingLive(true);
-    setLastError(null);
-    try {
-      const res = await fetch('/api/schedule/state');
-      const data = await res.json();
-      if (!res.ok || !data?.ok || !data.state) {
-        throw new Error(data?.error || 'Could not load active state from lighting backend.');
-      }
-
-      // Suppress the live-sync effect on this hydration commit so recalling NEVER pushes over active lights
-      skipNextLiveSyncRef.current = true;
-      setRecallNonce((n) => n + 1);
-
-      if (Array.isArray(data.state.customPresets)) {
-        setCustomPresets(data.state.customPresets);
-      }
-      if (Array.isArray(data.state.layers) && data.state.layers.length > 0) {
-        const hydratedLayers = cloneLayers(data.state.layers);
-        setLayers(hydratedLayers);
-        setSelectedLayerId(hydratedLayers[hydratedLayers.length - 1]?.id || '');
-      }
-      if (typeof data.state.masterBrightness === 'number') {
-        setMasterBrightness(data.state.masterBrightness);
-      }
-      if (
-        typeof data.state.activePresetId === 'string' ||
-        data.state.activePresetId === null
-      ) {
-        setActivePresetId(data.state.activePresetId);
-      }
-      if (typeof data.comboStepIndex === 'number') {
-        setComboStepIndex(data.comboStepIndex);
-      }
-      setComboLastSwitchAt(Date.now());
-      engineRef.current.reset();
-
-      if (!data.isCloudHosted) {
-        setIsStreaming(Boolean(data.isStreaming));
-        setHeadlessStreaming(Boolean(data.headlessStreaming));
-        if (typeof data.framesSent === 'number') {
-          setFramesSent(data.framesSent);
+  const handleRecallLive = useCallback(
+    async (enterLiveSync = true) => {
+      const targetId = selectedStripIdRef.current;
+      setIsRecallingLive(true);
+      setLastError(null);
+      try {
+        const res = await fetch('/api/schedule/state');
+        const data = await res.json();
+        if (!res.ok || !data?.ok || !data.state) {
+          throw new Error(data?.error || 'Could not load active state from lighting backend.');
         }
-      }
-      setServerSyncedAt(data.state.updatedAt || Date.now());
 
-      if (enterLiveSync) {
-        setIsDraftMode(false);
-      }
+        skipNextLiveSyncRef.current = true;
+        setRecallNonce((n) => n + 1);
 
-      const sceneLabel =
-        typeof data.activePresetName === 'string' && data.activePresetName
-          ? data.activePresetName
-          : 'Current Scene';
-      setLastExecutedNote(
-        `Recalled active backend scene "${sceneLabel}"${data.isStreaming ? ' (live stream active)' : ' (stream idle)'} without pushing to lights.`
-      );
-    } catch (err) {
-      setLastError(err instanceof Error ? err.message : 'Failed to recall active backend scene');
-    } finally {
-      setIsRecallingLive(false);
-    }
-  }, []);
+        if (Array.isArray(data.state.customPresets)) {
+          setCustomPresets(data.state.customPresets);
+        }
+
+        const serverStrips: LightStrip[] = Array.isArray(data.state.strips)
+          ? data.state.strips
+          : [];
+        const matched = serverStrips.find((s) => s.id === targetId);
+        const stripStatus = data.stripStatuses?.[targetId];
+
+        if (matched) {
+          const hydratedLayers = cloneLayers(matched.layers);
+          updateStripById(targetId, (prev) => ({
+            ...prev,
+            name: matched.name || prev.name,
+            device: sanitizeClientDevice(matched.device),
+            layers: hydratedLayers.length > 0 ? hydratedLayers : prev.layers,
+            masterBrightness:
+              typeof matched.masterBrightness === 'number'
+                ? matched.masterBrightness
+                : prev.masterBrightness,
+            activePresetId:
+              typeof matched.activePresetId === 'string' || matched.activePresetId === null
+                ? matched.activePresetId
+                : prev.activePresetId,
+            comboStepIndex:
+              typeof stripStatus?.comboStepIndex === 'number'
+                ? stripStatus.comboStepIndex
+                : matched.comboStepIndex ?? 0,
+          }));
+          if (hydratedLayers.length > 0) {
+            setSelectedLayerByStrip((prev) => ({
+              ...prev,
+              [targetId]: hydratedLayers[hydratedLayers.length - 1]?.id || '',
+            }));
+          }
+        } else if (Array.isArray(data.state.layers) && data.state.layers.length > 0) {
+          const hydratedLayers = cloneLayers(data.state.layers);
+          updateStripById(targetId, (prev) => ({
+            ...prev,
+            layers: hydratedLayers,
+            masterBrightness:
+              typeof data.state.masterBrightness === 'number'
+                ? data.state.masterBrightness
+                : prev.masterBrightness,
+            activePresetId:
+              typeof data.state.activePresetId === 'string' || data.state.activePresetId === null
+                ? data.state.activePresetId
+                : prev.activePresetId,
+            comboStepIndex: typeof data.comboStepIndex === 'number' ? data.comboStepIndex : 0,
+          }));
+          setSelectedLayerByStrip((prev) => ({
+            ...prev,
+            [targetId]: hydratedLayers[hydratedLayers.length - 1]?.id || '',
+          }));
+        }
+
+        setComboLastSwitchAtByStrip((prev) => ({ ...prev, [targetId]: Date.now() }));
+        getEngineForStrip(targetId).reset();
+
+        if (!data.isCloudHosted) {
+          setHeadlessStreaming(Boolean(data.headlessStreaming));
+          if (data.stripStatuses) {
+            applyServerStripStatuses(data.stripStatuses);
+          }
+        }
+        setServerSyncedAt(data.state.updatedAt || Date.now());
+
+        if (enterLiveSync) {
+          setStripDraftModes((prev) => ({ ...prev, [targetId]: false }));
+        }
+
+        const sceneLabel =
+          stripStatus?.activePresetName ||
+          (typeof data.activePresetName === 'string' && data.activePresetName
+            ? data.activePresetName
+            : 'Current Scene');
+        const liveFlag = Boolean(stripStatus?.isStreaming ?? data.isStreaming);
+        const stripName = matched?.name || 'selected strip';
+        setLastExecutedNote(
+          `Recalled active backend scene "${sceneLabel}" for ${stripName}${liveFlag ? ' (live stream active)' : ' (stream idle)'} without pushing to lights.`
+        );
+      } catch (err) {
+        setLastError(err instanceof Error ? err.message : 'Failed to recall active backend scene');
+      } finally {
+        setIsRecallingLive(false);
+      }
+    },
+    [updateStripById, getEngineForStrip, applyServerStripStatuses]
+  );
 
   const handleToggleDraftMode = useCallback(
     (nextDraft: boolean) => {
+      const sid = selectedStripIdRef.current;
       if (!nextDraft && !isCloudHosted && !bridgeConnectedRef.current) {
-        // Entering Live Sync recalls what is currently active on the backend rather than overwriting lights with a draft
         void handleRecallLive(true);
         return;
       }
-      setIsDraftMode(nextDraft);
+      setStripDraftModes((prev) => ({ ...prev, [sid]: nextDraft }));
     },
     [handleRecallLive, isCloudHosted]
   );
 
   const handleGoLive = useCallback(async () => {
-    const dev = deviceRef.current;
+    const current =
+      stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
+      stripsRef.current[0];
+    if (!current) return;
+    const dev = current.device;
     const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
+    const stripLive = Boolean(stripStatusesRef.current[current.id]?.isStreaming);
 
     if (!isValidPrivateLanIp(dev.ip)) {
       setLastError('Enter a valid private LAN IP address before going live.');
@@ -1356,16 +1963,17 @@ export default function App() {
 
     try {
       if (useServerSideStream) {
-        if (isStreaming) {
+        if (stripLive) {
           const res = await fetch('/api/schedule/sync', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              stripId: current.id,
               device: dev,
-              layers: layersRef.current,
-              masterBrightness: brightnessRef.current,
-              activePresetId,
-              comboStepIndex,
+              layers: current.layers,
+              masterBrightness: current.masterBrightness,
+              activePresetId: current.activePresetId,
+              comboStepIndex: current.comboStepIndex ?? 0,
               resetEngine: true,
               reason: 'go_live',
             }),
@@ -1375,17 +1983,20 @@ export default function App() {
             throw new Error(data.error || 'Failed to push live scene to server stream');
           }
           setServerSyncedAt(data.updatedAt || Date.now());
-          setLastExecutedNote(`Pushed draft scene live to ${dev.ip}.`);
+          if (data.stripStatuses) applyServerStripStatuses(data.stripStatuses);
+          setLastExecutedNote(`Pushed draft scene live to ${current.name} (${dev.ip}).`);
         } else {
           const res = await fetch('/api/govee/stream/start', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
             body: JSON.stringify({
+              stripId: current.id,
+              stripName: current.name,
               device: dev,
-              layers: layersRef.current,
-              masterBrightness: brightnessRef.current,
-              activePresetId,
-              comboStepIndex,
+              layers: current.layers,
+              masterBrightness: current.masterBrightness,
+              activePresetId: current.activePresetId,
+              comboStepIndex: current.comboStepIndex ?? 0,
               label: 'Push Live',
             }),
           });
@@ -1393,9 +2004,16 @@ export default function App() {
           if (!res.ok) {
             throw new Error(data.error || 'Failed to start live LAN stream');
           }
-          setIsStreaming(true);
-          setHeadlessStreaming(true);
-          setLastExecutedNote(`Started live scene stream to ${dev.ip}.`);
+          setHeadlessStreaming(Boolean(data.headlessStreaming ?? true));
+          if (data.stripStatuses) {
+            applyServerStripStatuses(data.stripStatuses);
+          } else {
+            setStripStatuses((prev) => ({
+              ...prev,
+              [current.id]: { isStreaming: true, framesSent: 0 },
+            }));
+          }
+          setLastExecutedNote(`Started live scene stream to ${current.name} (${dev.ip}).`);
         }
         return;
       }
@@ -1410,7 +2028,7 @@ export default function App() {
       await fetch(getApiEndpoint('razer-mode'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ ip: dev.ip, enabled: true }),
+        body: JSON.stringify({ ip: dev.ip, enabled: true, stripId: current.id }),
       }).catch(() => {});
 
       const res = await fetch(getApiEndpoint('frame'), {
@@ -1426,59 +2044,93 @@ export default function App() {
         const data = await res.json().catch(() => ({}));
         throw new Error(data.error || 'Failed to send live frame');
       }
-      setFramesSent((n) => n + 1);
-      setLastExecutedNote(`Live frame successfully pushed to ${dev.ip}!`);
+      setStripStatuses((prev) => ({
+        ...prev,
+        [current.id]: {
+          isStreaming: Boolean(prev[current.id]?.isStreaming),
+          framesSent: (prev[current.id]?.framesSent ?? 0) + 1,
+        },
+      }));
+      setLastExecutedNote(`Live frame successfully pushed to ${current.name} (${dev.ip})!`);
     } catch (err) {
       if (bridgeConnectedRef.current) setBridgeConnected(false);
       setLastError(err instanceof Error ? err.message : 'Go live failed');
     }
-  }, [getApiEndpoint, isCloudHosted, isStreaming, activePresetId, comboStepIndex]);
+  }, [getApiEndpoint, isCloudHosted, applyServerStripStatuses]);
 
-  // Presets & Preset Combo rotation handlers
-  const handleApplyPreset = useCallback(
-    (preset: ScenePreset) => {
+  // Presets & Preset Combo rotation handlers (scoped to selected strip)
+  const applyPresetToStrip = useCallback(
+    (stripId: string, preset: ScenePreset) => {
       if (isComboPreset(preset)) {
         const resolved = resolveComboPresets(preset, allPresets);
         const firstStep = resolved[0];
         const sourceLayers = firstStep ? firstStep.layers : preset.layers;
         const freshLayers = cloneLayers(sourceLayers);
+        updateStripById(stripId, (s) => ({
+          ...s,
+          layers: freshLayers.length > 0 ? freshLayers : s.layers,
+          masterBrightness: firstStep ? firstStep.masterBrightness : preset.masterBrightness,
+          activePresetId: preset.id,
+          comboStepIndex: 0,
+        }));
         if (freshLayers.length > 0) {
-          setLayers(freshLayers);
-          setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+          setSelectedLayerByStrip((prev) => ({
+            ...prev,
+            [stripId]: freshLayers[freshLayers.length - 1]?.id || '',
+          }));
         }
-        setMasterBrightness(firstStep ? firstStep.masterBrightness : preset.masterBrightness);
-        setActivePresetId(preset.id);
-        setComboStepIndex(0);
-        setComboLastSwitchAt(Date.now());
-        engineRef.current.reset();
+        setComboLastSwitchAtByStrip((prev) => ({ ...prev, [stripId]: Date.now() }));
+        getEngineForStrip(stripId).reset();
         return;
       }
 
       const freshLayers = cloneLayers(preset.layers);
-      setLayers(freshLayers);
-      setMasterBrightness(preset.masterBrightness);
-      setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
-      setActivePresetId(preset.id);
-      setComboStepIndex(0);
-      engineRef.current.reset();
+      updateStripById(stripId, (s) => ({
+        ...s,
+        layers: freshLayers,
+        masterBrightness: preset.masterBrightness,
+        activePresetId: preset.id,
+        comboStepIndex: 0,
+      }));
+      setSelectedLayerByStrip((prev) => ({
+        ...prev,
+        [stripId]: freshLayers[freshLayers.length - 1]?.id || '',
+      }));
+      getEngineForStrip(stripId).reset();
     },
-    [allPresets]
+    [allPresets, updateStripById, getEngineForStrip]
+  );
+
+  const handleApplyPreset = useCallback(
+    (preset: ScenePreset) => {
+      applyPresetToStrip(selectedStripIdRef.current, preset);
+    },
+    [applyPresetToStrip]
   );
 
   const handleSelectComboStep = useCallback(
     (stepIndex: number) => {
       if (activeComboSteps.length === 0) return;
-      const safeIdx = ((stepIndex % activeComboSteps.length) + activeComboSteps.length) % activeComboSteps.length;
+      const sid = selectedStripIdRef.current;
+      const safeIdx =
+        ((stepIndex % activeComboSteps.length) + activeComboSteps.length) %
+        activeComboSteps.length;
       const target = activeComboSteps[safeIdx];
       const freshLayers = cloneLayers(target.layers);
-      setLayers(freshLayers);
-      setMasterBrightness(target.masterBrightness);
-      setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
-      setComboStepIndex(safeIdx);
-      setComboLastSwitchAt(Date.now());
-      engineRef.current.reset();
+      updateStripById(sid, (s) => ({
+        ...s,
+        layers: freshLayers,
+        masterBrightness: target.masterBrightness,
+        comboStepIndex: safeIdx,
+      }));
+      setSelectedLayerByStrip((prev) => ({
+        ...prev,
+        [sid]: freshLayers[freshLayers.length - 1]?.id || '',
+      }));
+      setComboLastSwitchAtByStrip((prev) => ({ ...prev, [sid]: Date.now() }));
+      getEngineForStrip(sid).reset();
     },
-    [activeComboSteps]
+    [activeComboSteps, updateStripById, getEngineForStrip]
   );
 
   const handleSkipComboNext = useCallback(() => {
@@ -1494,23 +2146,62 @@ export default function App() {
     handleSelectComboStep(nextIdx);
   }, [activePreset, activeComboSteps, comboStepIndex, handleSelectComboStep]);
 
-  // Automatic timed rotation when a Preset Combo is active and playing
+  // Automatic timed combo rotation for the selected strip (when playing) AND any background streaming strips in Cloud+Bridge mode
   useEffect(() => {
-    if (!isPlaying || !activePreset || !isComboPreset(activePreset) || activeComboSteps.length < 2) {
-      return;
-    }
-    const intervalMs =
-      Math.max(5, Math.min(86400, Number(activePreset.comboIntervalSec) || 60)) * 1000;
-    const elapsed = Date.now() - comboLastSwitchAt;
-    const delayMs = Math.max(250, intervalMs - elapsed);
+    const timer = window.setInterval(() => {
+      const now = Date.now();
+      const useBrowserBridge = isCloudHostedRef.current || bridgeConnectedRef.current;
+      const activeId = selectedStripIdRef.current;
+      const statuses = stripStatusesRef.current;
 
-    const timer = window.setTimeout(() => {
-      handleSkipComboNext();
-    }, delayMs);
+      for (const strip of stripsRef.current) {
+        const isSelected = strip.id === activeId;
+        const shouldTick =
+          (isSelected && isPlayingRef.current) ||
+          (!isSelected && useBrowserBridge && Boolean(statuses[strip.id]?.isStreaming));
+        if (!shouldTick || !strip.activePresetId) continue;
 
-    return () => window.clearTimeout(timer);
-  }, [isPlaying, activePreset, activeComboSteps.length, comboLastSwitchAt, handleSkipComboNext]);
+        const preset = allPresets.find((p) => p.id === strip.activePresetId);
+        if (!preset || !isComboPreset(preset)) continue;
+        const steps = resolveComboPresets(preset, allPresets);
+        if (steps.length < 2) continue;
 
+        const intervalMs =
+          Math.max(5, Math.min(86400, Number(preset.comboIntervalSec) || 60)) * 1000;
+        const lastSwitch = comboLastSwitchAtByStrip[strip.id] ?? 0;
+        if (now - lastSwitch < intervalMs) continue;
+
+        const currentIdx = (strip.comboStepIndex ?? 0) % steps.length;
+        let nextIdx: number;
+        if (preset.comboShuffle) {
+          nextIdx = Math.floor(Math.random() * (steps.length - 1));
+          if (nextIdx >= currentIdx) nextIdx += 1;
+        } else {
+          nextIdx = (currentIdx + 1) % steps.length;
+        }
+        const target = steps[nextIdx];
+        const freshLayers = cloneLayers(target.layers);
+        updateStripById(strip.id, (s) => ({
+          ...s,
+          layers: freshLayers,
+          masterBrightness: target.masterBrightness,
+          comboStepIndex: nextIdx,
+        }));
+        if (isSelected) {
+          setSelectedLayerByStrip((prev) => ({
+            ...prev,
+            [strip.id]: freshLayers[freshLayers.length - 1]?.id || '',
+          }));
+        }
+        setComboLastSwitchAtByStrip((prev) => ({ ...prev, [strip.id]: now }));
+        getEngineForStrip(strip.id).reset();
+      }
+    }, 1000);
+
+    return () => window.clearInterval(timer);
+  }, [allPresets, comboLastSwitchAtByStrip, updateStripById, getEngineForStrip]);
+
+  // Execute a global schedule rule against ONLY its targeted light strip(s) (or all strips if none specified)
   const executeScheduleRule = useCallback(
     async (rule: ScheduleRule) => {
       const timeLabel = new Date().toLocaleTimeString([], {
@@ -1518,101 +2209,176 @@ export default function App() {
         minute: '2-digit',
         second: '2-digit',
       });
-      const dev = deviceRef.current;
+      const allStrips = stripsRef.current;
+      const targetIds = Array.isArray(rule.targetStripIds)
+        ? rule.targetStripIds.filter((id) => allStrips.some((s) => s.id === id))
+        : [];
+      const targetStrips =
+        targetIds.length > 0
+          ? allStrips.filter((s) => targetIds.includes(s.id))
+          : allStrips;
+
+      if (targetStrips.length === 0) return;
+
       const useServerSideStream = !isCloudHosted && !bridgeConnectedRef.current;
-      const canSendLan =
-        isValidPrivateLanIp(dev.ip) && (!isCloudHosted || bridgeConnectedRef.current);
+      const targetNames = targetStrips.map((s) => s.name).join(', ');
 
       if (rule.action === 'turn_off') {
-        setIsStreaming(false);
-        if (useServerSideStream) {
-          setHeadlessStreaming(false);
-          await fetch('/api/govee/stream/stop', { method: 'POST' }).catch(() => {});
+        let lanCount = 0;
+        for (const strip of targetStrips) {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [strip.id]: { isStreaming: false, framesSent: prev[strip.id]?.framesSent ?? 0 },
+          }));
+          if (useServerSideStream) {
+            await fetch('/api/govee/stream/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ stripId: strip.id }),
+            })
+              .then((r) => r.json())
+              .then((d) => {
+                if (typeof d?.headlessStreaming === 'boolean') {
+                  setHeadlessStreaming(d.headlessStreaming);
+                }
+                if (d?.stripStatuses) applyServerStripStatuses(d.stripStatuses);
+              })
+              .catch(() => {});
+          }
+          const canSend =
+            isValidPrivateLanIp(strip.device.ip) && (!isCloudHosted || bridgeConnectedRef.current);
+          if (canSend) {
+            if (!useServerSideStream) await sendRazerModeForStrip(strip, false);
+            await sendPowerForStrip(strip, false);
+            lanCount++;
+          }
         }
-        if (canSendLan) {
-          if (!useServerSideStream) await sendRazerMode(false);
-          await sendPower(false);
-          setLastExecutedNote(
-            `${timeLabel} · "${rule.name}" stopped stream and turned OFF ${dev.ip}.`
-          );
-        } else {
-          setLastExecutedNote(
-            `${timeLabel} · "${rule.name}" stopped local stream (connect LAN Bridge or Docker to power off hardware).`
-          );
-        }
+        setLastExecutedNote(
+          lanCount > 0
+            ? `${timeLabel} · "${rule.name}" stopped stream and turned OFF ${targetNames}.`
+            : `${timeLabel} · "${rule.name}" stopped local stream for ${targetNames} (connect LAN Bridge or Docker to power off hardware).`
+        );
         return;
       }
 
       if (rule.action === 'turn_on') {
-        setIsStreaming(false);
-        if (useServerSideStream) {
-          setHeadlessStreaming(false);
-          await fetch('/api/govee/stream/stop', { method: 'POST' }).catch(() => {});
+        let lanCount = 0;
+        for (const strip of targetStrips) {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [strip.id]: { isStreaming: false, framesSent: prev[strip.id]?.framesSent ?? 0 },
+          }));
+          if (useServerSideStream) {
+            await fetch('/api/govee/stream/stop', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ stripId: strip.id }),
+            })
+              .then((r) => r.json())
+              .then((d) => {
+                if (typeof d?.headlessStreaming === 'boolean') {
+                  setHeadlessStreaming(d.headlessStreaming);
+                }
+                if (d?.stripStatuses) applyServerStripStatuses(d.stripStatuses);
+              })
+              .catch(() => {});
+          }
+          const canSend =
+            isValidPrivateLanIp(strip.device.ip) && (!isCloudHosted || bridgeConnectedRef.current);
+          if (canSend) {
+            if (!useServerSideStream) await sendRazerModeForStrip(strip, false);
+            await sendPowerForStrip(strip, true);
+            lanCount++;
+          }
         }
-        if (canSendLan) {
-          if (!useServerSideStream) await sendRazerMode(false);
-          await sendPower(true);
-          setLastExecutedNote(`${timeLabel} · "${rule.name}" turned ON ${dev.ip}.`);
-        } else {
-          setLastExecutedNote(
-            `${timeLabel} · "${rule.name}" triggered Turn On (connect LAN Bridge or Docker to control hardware).`
-          );
-        }
+        setLastExecutedNote(
+          lanCount > 0
+            ? `${timeLabel} · "${rule.name}" turned ON ${targetNames}.`
+            : `${timeLabel} · "${rule.name}" triggered Turn On for ${targetNames} (connect LAN Bridge or Docker to control hardware).`
+        );
         return;
       }
 
       // start_scene
-      let sceneLabel = 'Current Studio Layers';
-      let targetLayers = layersRef.current;
-      let targetBrightness = brightnessRef.current;
-      let targetPresetId = activePresetId;
+      const matchedPreset =
+        rule.presetId !== 'current'
+          ? allPresets.find((p) => p.id === rule.presetId) || null
+          : null;
+      const sceneLabel = matchedPreset ? matchedPreset.name : 'Current Strip Layers';
 
-      if (rule.presetId !== 'current') {
-        const match = allPresets.find((p) => p.id === rule.presetId);
-        if (match) {
-          handleApplyPreset(match);
-          sceneLabel = match.name;
-          const resolvedFirst = isComboPreset(match)
-            ? resolveComboPresets(match, allPresets)[0]
-            : match;
-          targetLayers = cloneLayers(resolvedFirst ? resolvedFirst.layers : match.layers);
-          targetBrightness = resolvedFirst ? resolvedFirst.masterBrightness : match.masterBrightness;
-          targetPresetId = match.id;
-        }
-      }
       setIsPlaying(true);
+      let streamedCount = 0;
 
-      if (canSendLan) {
-        setFramesSent(0);
-        if (useServerSideStream) {
-          await fetch('/api/govee/stream/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              device: dev,
-              layers: targetLayers,
-              masterBrightness: targetBrightness,
-              activePresetId: targetPresetId,
-              label: rule.name,
-            }),
-          }).catch(() => {});
-          setIsStreaming(true);
-          setHeadlessStreaming(true);
-        } else {
-          await sendPower(true);
-          await sendRazerMode(true);
-          setIsStreaming(true);
+      for (const strip of targetStrips) {
+        let targetLayers = strip.layers;
+        let targetBrightness = strip.masterBrightness;
+        let targetPresetId = strip.activePresetId;
+
+        if (matchedPreset) {
+          applyPresetToStrip(strip.id, matchedPreset);
+          const resolvedFirst = isComboPreset(matchedPreset)
+            ? resolveComboPresets(matchedPreset, allPresets)[0]
+            : matchedPreset;
+          targetLayers = cloneLayers(resolvedFirst ? resolvedFirst.layers : matchedPreset.layers);
+          targetBrightness = resolvedFirst
+            ? resolvedFirst.masterBrightness
+            : matchedPreset.masterBrightness;
+          targetPresetId = matchedPreset.id;
         }
-        setLastExecutedNote(
-          `${timeLabel} · "${rule.name}" started "${sceneLabel}" and began streaming to ${dev.ip}.`
-        );
-      } else {
-        setLastExecutedNote(
-          `${timeLabel} · "${rule.name}" loaded "${sceneLabel}" in preview (connect LAN Bridge or Docker to stream to hardware).`
-        );
+
+        const canSend =
+          isValidPrivateLanIp(strip.device.ip) && (!isCloudHosted || bridgeConnectedRef.current);
+        if (canSend) {
+          streamedCount++;
+          setStripStatuses((prev) => ({
+            ...prev,
+            [strip.id]: { isStreaming: true, framesSent: 0 },
+          }));
+          if (useServerSideStream) {
+            await fetch('/api/govee/stream/start', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                stripId: strip.id,
+                stripName: strip.name,
+                device: strip.device,
+                layers: targetLayers,
+                masterBrightness: targetBrightness,
+                activePresetId: targetPresetId,
+                comboStepIndex: 0,
+                label: rule.name,
+              }),
+            })
+              .then((r) => r.json())
+              .then((d) => {
+                if (typeof d?.headlessStreaming === 'boolean') {
+                  setHeadlessStreaming(d.headlessStreaming);
+                }
+                if (d?.stripStatuses) applyServerStripStatuses(d.stripStatuses);
+              })
+              .catch(() => {});
+          } else {
+            await sendPowerForStrip(strip, true);
+            await sendRazerModeForStrip(strip, true);
+            setStripDraftModes((prev) => ({ ...prev, [strip.id]: false }));
+          }
+        }
       }
+
+      setLastExecutedNote(
+        streamedCount > 0
+          ? `${timeLabel} · "${rule.name}" started "${sceneLabel}" on ${targetNames}.`
+          : `${timeLabel} · "${rule.name}" loaded "${sceneLabel}" for ${targetNames} in preview (connect LAN Bridge or Docker to stream to hardware).`
+      );
     },
-    [allPresets, activePresetId, handleApplyPreset, isCloudHosted, sendPower, sendRazerMode]
+    [
+      allPresets,
+      applyPresetToStrip,
+      isCloudHosted,
+      sendPowerForStrip,
+      sendRazerModeForStrip,
+      applyServerStripStatuses,
+    ]
   );
 
   // Browser-side schedule evaluator (handles Cloud Run + Local Bridge mode; Docker/local executes headlessly in server.ts)
@@ -1642,7 +2408,7 @@ export default function App() {
           const key = `${rule.id}@${minuteKey}`;
           if (!triggeredBrowserKeysRef.current.has(key)) {
             triggeredBrowserKeysRef.current.add(key);
-            executeScheduleRule(rule);
+            void executeScheduleRule(rule);
           }
         }
       }
@@ -1663,7 +2429,6 @@ export default function App() {
     setCustomPresets((prev) => [created, ...prev]);
     setActivePresetId(created.id);
 
-    // Immediately persist on the server so it is globally available on any page load
     fetch('/api/presets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1695,16 +2460,26 @@ export default function App() {
     });
 
     if (activateImmediately || activePresetId === normalized.id) {
+      const sid = selectedStripIdRef.current;
       if (resolvedFirst) {
         const freshLayers = cloneLayers(resolvedFirst.layers);
-        setLayers(freshLayers);
-        setMasterBrightness(resolvedFirst.masterBrightness);
-        setSelectedLayerId(freshLayers[freshLayers.length - 1]?.id || '');
+        updateStripById(sid, (s) => ({
+          ...s,
+          layers: freshLayers,
+          masterBrightness: resolvedFirst.masterBrightness,
+          activePresetId: normalized.id,
+          comboStepIndex: 0,
+        }));
+        setSelectedLayerByStrip((prev) => ({
+          ...prev,
+          [sid]: freshLayers[freshLayers.length - 1]?.id || '',
+        }));
+      } else {
+        setActivePresetId(normalized.id);
+        setComboStepIndex(0);
       }
-      setActivePresetId(normalized.id);
-      setComboStepIndex(0);
-      setComboLastSwitchAt(Date.now());
-      engineRef.current.reset();
+      setComboLastSwitchAtByStrip((prev) => ({ ...prev, [sid]: Date.now() }));
+      getEngineForStrip(sid).reset();
     }
 
     fetch('/api/presets', {
@@ -1723,9 +2498,10 @@ export default function App() {
 
   const handleDeleteCustomPreset = (id: string) => {
     setCustomPresets((prev) => prev.filter((p) => p.id !== id));
-    if (activePresetId === id) setActivePresetId(null);
+    setStrips((prev) =>
+      prev.map((s) => (s.activePresetId === id ? { ...s, activePresetId: null } : s))
+    );
 
-    // Immediately remove from server persistence
     fetch(`/api/presets/${encodeURIComponent(id)}`, {
       method: 'DELETE',
     })
@@ -1742,7 +2518,6 @@ export default function App() {
     setCustomPresets((prev) => [imported, ...prev]);
     handleApplyPreset(imported);
 
-    // Immediately persist imported JSON preset on the server so it is globally available
     fetch('/api/presets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
@@ -1839,52 +2614,65 @@ export default function App() {
   const currentKit = HARDWARE_KITS.find((k) => k.id === device.kitId);
   const kitLabel =
     device.kitId === 'custom'
-      ? `Custom Light (${device.ledCount} ${device.ledCount === 1 ? 'LED' : 'LEDs'}${
+      ? `${selectedStrip.name} · Custom (${device.ledCount} ${device.ledCount === 1 ? 'LED' : 'LEDs'}${
           device.razerOutputCount !== device.ledCount
             ? ` · ${device.razerOutputCount} segs`
             : ''
         })`
       : currentKit
-        ? currentKit.label
-        : `${device.ledCount} LEDs`;
+        ? `${selectedStrip.name} · ${currentKit.label}`
+        : `${selectedStrip.name} · ${device.ledCount} LEDs`;
   const activeSceneName =
     allPresets.find((p) => p.id === activePresetId)?.name || 'Custom Layered Scene';
 
+  const isLightWorkspace = activeTab === 'studio' || activeTab === 'presets';
+
+  const openLightSubTab = (sub: LightSubTab) => {
+    setLastLightSubTab(sub);
+    setActiveTab(sub);
+  };
+
   return (
     <div className="min-h-screen bg-[#0A0C10] text-[#E6EAF2] flex flex-col">
-      {/* Strict 3-Zone Top Bar Contract */}
+      {/* Global Top Menu Bar */}
       <header className="sticky top-0 z-30 bg-[#0A0C10]/95 backdrop-blur border-b border-[#1D222E]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-8">
-          {/* Zone 1: Single-element brand wordmark */}
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+          {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('studio')}
+            onClick={() => openLightSubTab(lastLightSubTab)}
             className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
           >
             Eave Studio
           </button>
 
-          {/* Zone 2: Clean single-line navigation links */}
+          {/* Zone 2: Top-Level Workspace Navigation */}
           <nav
             aria-label="Primary workspace navigation"
             className="flex items-center gap-6 overflow-x-auto"
           >
             {(
               [
-                { id: 'studio', label: 'Studio' },
-                { id: 'presets', label: 'Presets' },
+                { id: 'lights', label: 'Lights' },
                 { id: 'schedule', label: 'Schedule' },
                 { id: 'lan', label: 'LAN Output' },
                 { id: 'logs', label: 'Logs' },
                 { id: 'protocol', label: 'Protocol' },
               ] as const
             ).map((item) => {
-              const active = activeTab === item.id;
+              const active =
+                item.id === 'lights' ? isLightWorkspace : activeTab === item.id;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  onClick={() => setActiveTab(item.id)}
+                  onClick={() => {
+                    if (item.id === 'lights') {
+                      openLightSubTab(lastLightSubTab);
+                    } else {
+                      setActiveTab(item.id);
+                    }
+                  }}
                   className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                   }`}
@@ -1898,65 +2686,44 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Active Preset Save & Primary Action */}
-          <div className="flex items-center gap-3 shrink-0">
-            {activePresetName && (
-              <div className="hidden sm:inline-flex items-center gap-2 px-3 py-1.5 rounded-md bg-[#151A25] border border-[#232936] text-xs">
-                {activePreset && isComboPreset(activePreset) ? (
-                  <>
-                    <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                    <span className="font-semibold text-amber-300 truncate max-w-[120px]">
-                      {activePresetName}
-                    </span>
-                    {activeComboSubPreset && (
-                      <span className="text-[#94A3B8] truncate max-w-[120px] hidden md:inline">
-                        · {activeComboSubPreset.name}
-                      </span>
-                    )}
-                    <button
-                      type="button"
-                      onClick={handleSkipComboNext}
-                      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
-                      title="Skip to the next preset in this combo"
-                    >
-                      <SkipForward className="w-3 h-3" />
-                      <span>Next</span>
-                    </button>
-                  </>
-                ) : (
-                  <>
-                    <span className="text-[#64748B]">Preset:</span>
-                    <span className="font-semibold text-amber-300 truncate max-w-[140px]">
-                      {activePresetName}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handleSaveActivePresetChanges}
-                      className={`inline-flex items-center justify-center gap-1 min-w-[92px] px-2 py-0.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                        presetSavedFlash
-                          ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
-                          : 'bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border-amber-500/30'
-                      }`}
-                      title="Save current adjustments back to this preset"
-                    >
-                      {presetSavedFlash ? (
-                        <>
-                          <Check className="w-3 h-3" />
-                          <span>Saved</span>
-                        </>
-                      ) : (
-                        <span>Save Changes</span>
-                      )}
-                    </button>
-                  </>
-                )}
-              </div>
-            )}
+          {/* Zone 3: Light Strip Switcher Dropdown & Primary Stream Action */}
+          <div className="flex items-center gap-2.5 shrink-0">
+            <div className="relative flex items-center">
+              <select
+                aria-label="Active light strip"
+                value={selectedStrip.id}
+                onChange={(e) => {
+                  if (e.target.value === '__manage_strips__') {
+                    setActiveTab('lan');
+                    return;
+                  }
+                  handleSelectStrip(e.target.value);
+                }}
+                className="appearance-none bg-[#151A25] hover:bg-[#1B2231] border border-[#252D3D] focus:border-amber-500 rounded-md pl-3 pr-8 py-1.5 text-xs font-medium text-[#F8FAFC] focus:outline-none cursor-pointer max-w-[200px] sm:max-w-[240px] truncate"
+              >
+                {strips.map((strip) => {
+                  const stripLive = Boolean(stripStatuses[strip.id]?.isStreaming);
+                  return (
+                    <option key={strip.id} value={strip.id}>
+                      {strip.name}
+                      {stripLive ? ' · Live' : ''}
+                    </option>
+                  );
+                })}
+                <option value="__manage_strips__">+ Manage Light Strips…</option>
+              </select>
+              <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] pointer-events-none absolute right-2.5" />
+            </div>
 
             <button
               type="button"
               onClick={handleToggleStream}
-              className={`inline-flex items-center gap-2 px-4 py-2 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+              title={
+                activeStreamingCount > 1
+                  ? `${activeStreamingCount} light strips currently streaming`
+                  : undefined
+              }
+              className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                 isStreaming
                   ? 'bg-rose-600 hover:bg-rose-500 text-white'
                   : 'bg-amber-500 hover:bg-amber-400 text-[#0A0C10]'
@@ -1967,35 +2734,150 @@ export default function App() {
             </button>
           </div>
         </div>
+
+        {/* Dedicated Strip-Scoped Sub-Header (Studio & Presets for the selected light strip) */}
+        {isLightWorkspace && (
+          <div className="bg-[#0D1017] border-t border-[#1A1F2B]">
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-11 py-1.5 flex flex-wrap items-center justify-between gap-3">
+              {/* Selected Strip Context & Sub-Navigation */}
+              <div className="flex items-center gap-4 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="text-xs font-semibold text-[#F8FAFC] truncate max-w-[180px]">
+                    {selectedStrip.name}
+                  </span>
+                  <span className="hidden md:inline text-[11px] font-mono tabular-nums text-[#64748B] whitespace-nowrap">
+                    {device.ip || 'No IP'} · {device.ledCount} LEDs
+                  </span>
+                  {isStreaming && (
+                    <span className="hidden sm:inline text-[11px] font-mono text-emerald-400 whitespace-nowrap">
+                      · Live
+                    </span>
+                  )}
+                </div>
+
+                <span className="h-4 w-px bg-[#202634] shrink-0" aria-hidden="true" />
+
+                <nav aria-label="Selected light strip views" className="flex items-center gap-1">
+                  {(
+                    [
+                      { id: 'studio', label: 'Studio' },
+                      { id: 'presets', label: 'Presets' },
+                    ] as const
+                  ).map((sub) => {
+                    const active = activeTab === sub.id;
+                    return (
+                      <button
+                        key={sub.id}
+                        type="button"
+                        onClick={() => openLightSubTab(sub.id)}
+                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                          active
+                            ? 'bg-[#1A2130] text-amber-300 border border-amber-500/40'
+                            : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141923] border border-transparent'
+                        }`}
+                      >
+                        {sub.label}
+                      </button>
+                    );
+                  })}
+                </nav>
+              </div>
+
+              {/* Active Preset Save / Combo Next Control for Selected Strip */}
+              <div className="flex items-center gap-3 shrink-0">
+                {activeStreamingCount > 0 && (
+                  <span className="hidden lg:inline text-[11px] font-mono tabular-nums text-[#64748B]">
+                    {activeStreamingCount}/{strips.length} strips streaming
+                  </span>
+                )}
+
+                {activePresetName && (
+                  <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#131823] border border-[#232936] text-xs">
+                    {activePreset && isComboPreset(activePreset) ? (
+                      <>
+                        <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+                        <span className="font-semibold text-amber-300 truncate max-w-[120px]">
+                          {activePresetName}
+                        </span>
+                        {activeComboSubPreset && (
+                          <span className="text-[#94A3B8] truncate max-w-[120px] hidden sm:inline">
+                            · {activeComboSubPreset.name}
+                          </span>
+                        )}
+                        <button
+                          type="button"
+                          onClick={handleSkipComboNext}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
+                          title="Skip to the next preset in this combo"
+                        >
+                          <SkipForward className="w-3 h-3" />
+                          <span>Next</span>
+                        </button>
+                      </>
+                    ) : (
+                      <>
+                        <span className="text-[#64748B]">Preset:</span>
+                        <span className="font-semibold text-amber-300 truncate max-w-[140px]">
+                          {activePresetName}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={handleSaveActivePresetChanges}
+                          className={`inline-flex items-center justify-center gap-1 min-w-[92px] px-2 py-0.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                            presetSavedFlash
+                              ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                              : 'bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border-amber-500/30'
+                          }`}
+                          title="Save current adjustments back to this preset"
+                        >
+                          {presetSavedFlash ? (
+                            <>
+                              <Check className="w-3 h-3" />
+                              <span>Saved</span>
+                            </>
+                          ) : (
+                            <span>Save Changes</span>
+                          )}
+                        </button>
+                      </>
+                    )}
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
       </header>
 
       {/* Main Content Container */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 flex flex-col gap-5">
-        {/* Dominant Focal Anchor: Real-Time Architectural Roofline Preview */}
-        <RooflinePreview
-          colorsRef={colorsRef}
-          ledCount={device.ledCount}
-          isPlaying={isPlaying}
-          onTogglePlay={() => setIsPlaying((p) => !p)}
-          onResetEngine={() => engineRef.current.reset()}
-          masterBrightness={effectiveBrightness}
-          onMasterBrightnessChange={setMasterBrightness}
-          solarBrightnessActive={isSolarBrightnessActive}
-          solarBrightnessLabel={`${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}`}
-          onClickSolarBadge={() => setActiveTab('schedule')}
-          previewMode={previewMode}
-          onPreviewModeChange={setPreviewMode}
-          kitLabel={kitLabel}
-          activeLayerCount={layers.filter((l) => l.enabled).length}
-          isStreaming={isStreaming}
-          isDraftMode={isDraftMode}
-          onToggleDraftMode={handleToggleDraftMode}
-          onGoLive={handleGoLive}
-          onRecallLive={() => {
-            void handleRecallLive(true);
-          }}
-          isRecallingLive={isRecallingLive}
-        />
+        {/* Dominant Focal Anchor: Selected Strip Real-Time Preview (scoped to Lights workspace) */}
+        {isLightWorkspace && (
+          <RooflinePreview
+            colorsRef={colorsRef}
+            ledCount={device.ledCount}
+            isPlaying={isPlaying}
+            onTogglePlay={() => setIsPlaying((p) => !p)}
+            onResetEngine={() => getEngineForStrip(selectedStrip.id).reset()}
+            masterBrightness={effectiveBrightness}
+            onMasterBrightnessChange={setMasterBrightness}
+            solarBrightnessActive={isSolarBrightnessActive}
+            solarBrightnessLabel={`${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}`}
+            onClickSolarBadge={() => setActiveTab('schedule')}
+            previewMode={previewMode}
+            onPreviewModeChange={setPreviewMode}
+            kitLabel={kitLabel}
+            activeLayerCount={layers.filter((l) => l.enabled).length}
+            isStreaming={isStreaming}
+            isDraftMode={isDraftMode}
+            onToggleDraftMode={handleToggleDraftMode}
+            onGoLive={handleGoLive}
+            onRecallLive={() => {
+              void handleRecallLive(true);
+            }}
+            isRecallingLive={isRecallingLive}
+          />
+        )}
 
         {/* Workspace Tab Views */}
         {activeTab === 'studio' && (
@@ -2058,6 +2940,7 @@ export default function App() {
             schedule={schedule}
             onUpdateSchedule={setSchedule}
             presets={allPresets}
+            strips={strips}
             onTestRuleNow={executeScheduleRule}
             lastExecutedNote={lastExecutedNote}
             isCloudHosted={isCloudHosted}
@@ -2068,8 +2951,20 @@ export default function App() {
 
         {activeTab === 'lan' && (
           <LanBridgePanel
+            strips={strips}
+            selectedStripId={selectedStrip.id}
+            stripStatuses={stripStatuses}
+            onSelectStrip={handleSelectStrip}
+            onAddStrip={handleAddStrip}
+            onRenameStrip={handleRenameStrip}
+            onDeleteStrip={(id) => {
+              void handleDeleteStrip(id);
+            }}
+            onToggleStripStream={(id) => {
+              void handleToggleStripStream(id);
+            }}
             device={device}
-            onUpdateDevice={(patch) => setDevice((prev) => ({ ...prev, ...patch }))}
+            onUpdateDevice={setDevice}
             isStreaming={isStreaming}
             onToggleStream={handleToggleStream}
             onSendRazerMode={sendRazerMode}

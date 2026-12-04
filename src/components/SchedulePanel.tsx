@@ -22,6 +22,7 @@ import {
   resolveRuleTimeForDate,
 } from '../engine/solarCalc';
 import type {
+  LightStrip,
   ScenePreset,
   ScheduleActionType,
   ScheduleConfig,
@@ -35,6 +36,7 @@ interface SchedulePanelProps {
   schedule: ScheduleConfig;
   onUpdateSchedule: (next: ScheduleConfig) => void;
   presets: ScenePreset[];
+  strips: LightStrip[];
   onTestRuleNow: (rule: ScheduleRule) => Promise<void>;
   lastExecutedNote: string | null;
   isCloudHosted: boolean;
@@ -65,6 +67,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
   schedule,
   onUpdateSchedule,
   presets,
+  strips,
   onTestRuleNow,
   lastExecutedNote,
   isCloudHosted,
@@ -323,6 +326,21 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
       ? rule.daysOfWeek.filter((d) => d !== dayIndex)
       : [...rule.daysOfWeek, dayIndex].sort((a, b) => a - b);
     updateRule(rule.id, { daysOfWeek: nextDays });
+  };
+
+  const toggleRuleStrip = (rule: ScheduleRule, stripId: string) => {
+    const validIds = new Set(strips.map((s) => s.id));
+    const current = (rule.targetStripIds || []).filter((id) => validIds.has(id));
+    if (current.length === 0) {
+      // Switching from "All Strips" to a single chosen strip
+      updateRule(rule.id, { targetStripIds: [stripId] });
+      return;
+    }
+    const exists = current.includes(stripId);
+    const next = exists ? current.filter((id) => id !== stripId) : [...current, stripId];
+    // If all strips are selected or none remain, normalize to [] ("All Strips")
+    const normalized = next.length === 0 || next.length >= strips.length ? [] : next;
+    updateRule(rule.id, { targetStripIds: normalized });
   };
 
   const deleteRule = (id: string) => {
@@ -1173,7 +1191,7 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                             onChange={(e) => updateRule(rule.id, { presetId: e.target.value })}
                             className="bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-2.5 py-1.5 text-xs text-[#E2E8F0] focus:outline-none cursor-pointer"
                           >
-                            <option value="current">Current Studio Layers</option>
+                            <option value="current">Current Strip Layers</option>
                             {presets.map((p) => (
                               <option key={p.id} value={p.id}>
                                 {p.name}
@@ -1183,6 +1201,51 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {/* Target Light Strips Selector */}
+                    {(() => {
+                      const validStripIds = new Set(strips.map((s) => s.id));
+                      const activeTargets = (rule.targetStripIds || []).filter((id) =>
+                        validStripIds.has(id)
+                      );
+                      const isAllStrips = activeTargets.length === 0;
+                      return (
+                        <div className="flex flex-wrap items-center gap-2 pt-3 border-t border-[#1A1F2B]">
+                          <span className="text-[11px] font-medium text-[#64748B] mr-0.5">
+                            Target Strips:
+                          </span>
+                          <button
+                            type="button"
+                            onClick={() => updateRule(rule.id, { targetStripIds: [] })}
+                            className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                              isAllStrips
+                                ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                                : 'bg-[#0A0C10] text-[#94A3B8] border-[#1E2430] hover:text-[#E2E8F0]'
+                            }`}
+                          >
+                            All Strips ({strips.length})
+                          </button>
+                          {strips.map((strip) => {
+                            const selected = !isAllStrips && activeTargets.includes(strip.id);
+                            return (
+                              <button
+                                key={strip.id}
+                                type="button"
+                                onClick={() => toggleRuleStrip(rule, strip.id)}
+                                className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                                  selected
+                                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                                    : 'bg-[#0A0C10] text-[#94A3B8] border-[#1E2430] hover:text-[#E2E8F0]'
+                                }`}
+                                title={`${strip.name} (${strip.device.ip})`}
+                              >
+                                {strip.name}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      );
+                    })()}
                   </div>
                 );
               })}

@@ -40,11 +40,13 @@ import type {
   DeviceConfig,
   DiscoveredDevice,
   EffectLayer,
+  LightStrip,
   RGB,
   ScheduleConfig,
   ScheduleRule,
   ScenePreset,
   SolarBrightnessConfig,
+  StripRuntimeStatus,
 } from './src/types/lighting.ts';
 
 function resolveModuleDir(): string {
@@ -62,15 +64,21 @@ const isCloudHosted = Boolean(process.env.K_SERVICE);
 const PORT = isProd ? Number(process.env.PORT) || 3000 : 3000;
 const app = express();
 
-// Bounded JSON body limit (enough for schedule + custom presets sync)
-app.use(express.json({ limit: '256kb' }));
+// Bounded JSON body limit (enough for multiple strips + schedule + custom presets sync)
+app.use(express.json({ limit: '512kb' }));
 
 // Persistent data directory (mounted as /app/data in Docker)
 const DATA_DIR = path.resolve(process.env.DATA_DIR || path.join(__dirname, 'data'));
 const STATE_FILE = path.resolve(DATA_DIR, 'eave-state.json');
 
+const MAX_STRIPS = 16;
+const DEFAULT_STRIP_ID = 'strip-main';
+
 interface PersistedServerState {
   schedule: ScheduleConfig | null;
+  strips: LightStrip[];
+  selectedStripId: string;
+  // Legacy single-strip mirrors (kept synced to selected strip for backward compatibility)
   device: DeviceConfig | null;
   layers: EffectLayer[];
   masterBrightness: number;
@@ -150,27 +158,152 @@ function sanitizeColorPalette(raw: unknown): ColorSwatch[] | null {
 
 const defaultPreset = BUILTIN_PRESETS[0];
 
+const DEFAULT_DEVICE_CONFIG: DeviceConfig = {
+  ip: '192.168.1.50',
+  port: GOVEE_UDP_PORT,
+  kitId: 'h805b-100',
+  ledCount: 72,
+  razerOutputCount: 72,
+  gradientMode: true,
+  fps: 20,
+  reverseOrder: false,
+};
+
+function createDefaultStrip(overrides?: Partial<LightStrip>): LightStrip {
+  return {
+    id: overrides?.id || DEFAULT_STRIP_ID,
+    name: overrides?.name || 'Main Roofline',
+    device: { ...DEFAULT_DEVICE_CONFIG, ...(overrides?.device || {}), port: GOVEE_UDP_PORT },
+    layers:
+      Array.isArray(overrides?.layers) && overrides.layers.length > 0
+        ? overrides.layers.map((l) => normalizeLayerColors(l))
+        : defaultPreset.layers.map((l) => normalizeLayerColors(l)),
+    masterBrightness:
+      typeof overrides?.masterBrightness === 'number'
+        ? Math.max(5, Math.min(100, Math.round(overrides.masterBrightness)))
+        : defaultPreset.masterBrightness,
+    activePresetId:
+      typeof overrides?.activePresetId === 'string' || overrides?.activePresetId === null
+        ? overrides.activePresetId
+        : defaultPreset.id,
+    comboStepIndex:
+      typeof overrides?.comboStepIndex === 'number' && Number.isFinite(overrides.comboStepIndex)
+        ? Math.max(0, Math.floor(overrides.comboStepIndex))
+        : 0,
+    isStreaming: Boolean(overrides?.isStreaming),
+  };
+}
+
+function sanitizeDeviceConfigStrict(rawDevice: unknown, fallback: DeviceConfig): DeviceConfig {
+  if (!rawDevice || typeof rawDevice !== 'object') return { ...fallback, port: GOVEE_UDP_PORT };
+  const d = rawDevice as Record<string, unknown>;
+  return {
+    ip: typeof d.ip === 'string' ? d.ip.trim().slice(0, 32) : fallback.ip,
+    port: GOVEE_UDP_PORT,
+    kitId: typeof d.kitId === 'string' && d.kitId.trim() ? d.kitId.trim().slice(0, 32) : fallback.kitId,
+    ledCount: Math.max(1, Math.min(255, Math.round(Number(d.ledCount) || fallback.ledCount || 72))),
+    razerOutputCount: Math.max(
+      1,
+      Math.min(255, Math.round(Number(d.razerOutputCount) || fallback.razerOutputCount || 72))
+    ),
+    gradientMode: typeof d.gradientMode === 'boolean' ? d.gradientMode : fallback.gradientMode,
+    fps: Math.max(5, Math.min(30, Math.round(Number(d.fps) || fallback.fps || 20))),
+    reverseOrder: typeof d.reverseOrder === 'boolean' ? d.reverseOrder : fallback.reverseOrder,
+  };
+}
+
+function sanitizeLightStrip(raw: unknown, fallbackIndex: number): LightStrip | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const obj = raw as Record<string, unknown>;
+  const id =
+    typeof obj.id === 'string' && obj.id.trim()
+      ? obj.id.trim().slice(0, 64)
+      : fallbackIndex === 0
+        ? DEFAULT_STRIP_ID
+        : `strip-${fallbackIndex + 1}`;
+  const name =
+    typeof obj.name === 'string' && obj.name.trim()
+      ? obj.name.trim().slice(0, 48)
+      : fallbackIndex === 0
+        ? 'Main Roofline'
+        : `Light Strip ${fallbackIndex + 1}`;
+  const device = sanitizeDeviceConfigStrict(obj.device, DEFAULT_DEVICE_CONFIG);
+  const layers =
+    Array.isArray(obj.layers) && obj.layers.length > 0
+      ? (obj.layers as EffectLayer[]).slice(0, 16).map((l) => normalizeLayerColors(l))
+      : defaultPreset.layers.map((l) => normalizeLayerColors(l));
+  const masterBrightness =
+    typeof obj.masterBrightness === 'number' && Number.isFinite(obj.masterBrightness)
+      ? Math.max(5, Math.min(100, Math.round(obj.masterBrightness)))
+      : defaultPreset.masterBrightness;
+  const activePresetId =
+    typeof obj.activePresetId === 'string'
+      ? obj.activePresetId.slice(0, 64)
+      : obj.activePresetId === null
+        ? null
+        : defaultPreset.id;
+  const comboStepIndex =
+    typeof obj.comboStepIndex === 'number' && Number.isFinite(obj.comboStepIndex)
+      ? Math.max(0, Math.floor(obj.comboStepIndex))
+      : 0;
+  return {
+    id,
+    name,
+    device,
+    layers,
+    masterBrightness,
+    activePresetId,
+    comboStepIndex,
+    isStreaming: Boolean(obj.isStreaming),
+  };
+}
+
+const initialDefaultStrip = createDefaultStrip();
+
 let serverState: PersistedServerState = {
   schedule: null,
-  device: {
-    ip: '192.168.1.50',
-    port: GOVEE_UDP_PORT,
-    kitId: 'h805b-100',
-    ledCount: 72,
-    razerOutputCount: 72,
-    gradientMode: true,
-    fps: 20,
-    reverseOrder: false,
-  },
-  layers: defaultPreset.layers,
-  masterBrightness: defaultPreset.masterBrightness,
-  activePresetId: defaultPreset.id,
+  strips: [initialDefaultStrip],
+  selectedStripId: initialDefaultStrip.id,
+  device: initialDefaultStrip.device,
+  layers: initialDefaultStrip.layers,
+  masterBrightness: initialDefaultStrip.masterBrightness,
+  activePresetId: initialDefaultStrip.activePresetId,
   customPresets: [],
   colorPalette: DEFAULT_COLOR_PALETTE.map((sw) => ({ ...sw })),
   activityLogs: [],
   isStreaming: false,
   updatedAt: 0,
 };
+
+function getSelectedStrip(): LightStrip {
+  const match = serverState.strips.find((s) => s.id === serverState.selectedStripId);
+  if (match) return match;
+  if (serverState.strips.length === 0) {
+    const fallback = createDefaultStrip();
+    serverState.strips = [fallback];
+    serverState.selectedStripId = fallback.id;
+    return fallback;
+  }
+  serverState.selectedStripId = serverState.strips[0].id;
+  return serverState.strips[0];
+}
+
+function getStripById(stripId?: string | null): LightStrip {
+  if (stripId && typeof stripId === 'string') {
+    const found = serverState.strips.find((s) => s.id === stripId);
+    if (found) return found;
+  }
+  return getSelectedStrip();
+}
+
+function syncLegacyMirrors(): void {
+  const selected = getSelectedStrip();
+  serverState.device = selected.device;
+  serverState.layers = selected.layers;
+  serverState.masterBrightness = selected.masterBrightness;
+  serverState.activePresetId = selected.activePresetId;
+  serverState.isStreaming = serverState.strips.some((s) => Boolean(s.isStreaming));
+}
 
 function loadPersistedState(): void {
   try {
@@ -180,21 +313,57 @@ function loadPersistedState(): void {
     const parsed = JSON.parse(raw);
     if (parsed && typeof parsed === 'object') {
       const loadedPalette = sanitizeColorPalette(parsed.colorPalette);
+
+      // Migrate legacy single-strip state if `strips` array is not present
+      let loadedStrips: LightStrip[] = [];
+      if (Array.isArray(parsed.strips) && parsed.strips.length > 0) {
+        const seenIds = new Set<string>();
+        for (let i = 0; i < parsed.strips.length && loadedStrips.length < MAX_STRIPS; i++) {
+          const sanitized = sanitizeLightStrip(parsed.strips[i], i);
+          if (sanitized && !seenIds.has(sanitized.id)) {
+            seenIds.add(sanitized.id);
+            loadedStrips.push(sanitized);
+          }
+        }
+      }
+
+      if (loadedStrips.length === 0) {
+        loadedStrips = [
+          createDefaultStrip({
+            id: DEFAULT_STRIP_ID,
+            name: 'Main Roofline',
+            device: sanitizeDeviceConfigStrict(parsed.device, DEFAULT_DEVICE_CONFIG),
+            layers:
+              Array.isArray(parsed.layers) && parsed.layers.length > 0
+                ? parsed.layers.map((l: EffectLayer) => normalizeLayerColors(l))
+                : defaultPreset.layers,
+            masterBrightness:
+              typeof parsed.masterBrightness === 'number'
+                ? parsed.masterBrightness
+                : defaultPreset.masterBrightness,
+            activePresetId:
+              typeof parsed.activePresetId === 'string' || parsed.activePresetId === null
+                ? parsed.activePresetId
+                : defaultPreset.id,
+            isStreaming: Boolean(parsed.isStreaming),
+          }),
+        ];
+      }
+
+      const selectedStripId =
+        typeof parsed.selectedStripId === 'string' &&
+        loadedStrips.some((s) => s.id === parsed.selectedStripId)
+          ? parsed.selectedStripId
+          : loadedStrips[0].id;
+
       serverState = {
         schedule: parsed.schedule ?? null,
-        device: parsed.device ?? serverState.device,
-        layers:
-          Array.isArray(parsed.layers) && parsed.layers.length > 0
-            ? parsed.layers.map((l: EffectLayer) => normalizeLayerColors(l))
-            : serverState.layers,
-        masterBrightness:
-          typeof parsed.masterBrightness === 'number'
-            ? parsed.masterBrightness
-            : serverState.masterBrightness,
-        activePresetId:
-          typeof parsed.activePresetId === 'string' || parsed.activePresetId === null
-            ? parsed.activePresetId
-            : serverState.activePresetId,
+        strips: loadedStrips,
+        selectedStripId,
+        device: loadedStrips[0].device,
+        layers: loadedStrips[0].layers,
+        masterBrightness: loadedStrips[0].masterBrightness,
+        activePresetId: loadedStrips[0].activePresetId,
         customPresets: Array.isArray(parsed.customPresets)
           ? parsed.customPresets.map((p: ScenePreset) => ({
               ...p,
@@ -205,10 +374,13 @@ function loadPersistedState(): void {
           : [],
         colorPalette: loadedPalette ?? serverState.colorPalette,
         activityLogs: sanitizeActivityLogs(parsed.activityLogs),
-        isStreaming: Boolean(parsed.isStreaming),
+        isStreaming: loadedStrips.some((s) => Boolean(s.isStreaming)),
         updatedAt: typeof parsed.updatedAt === 'number' ? parsed.updatedAt : Date.now(),
       };
-      console.log('[Eave Studio] Loaded persisted state from', STATE_FILE);
+      syncLegacyMirrors();
+      console.log(
+        `[Eave Studio] Loaded persisted state from ${STATE_FILE} (${loadedStrips.length} light ${loadedStrips.length === 1 ? 'strip' : 'strips'})`
+      );
     }
   } catch (err) {
     console.warn('[Eave Studio] Could not load persisted state:', err instanceof Error ? err.message : err);
@@ -217,6 +389,7 @@ function loadPersistedState(): void {
 
 function savePersistedState(): void {
   try {
+    syncLegacyMirrors();
     if (!STATE_FILE.startsWith(DATA_DIR + path.sep)) return;
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(STATE_FILE, JSON.stringify(serverState, null, 2), 'utf8');
@@ -304,18 +477,55 @@ function validateTargetIp(ip: unknown): string | null {
 }
 
 // ============================================================================
-// Continuous Server-Side Lighting Stream & Scheduler (runs 24/7 in Docker/Local)
+// Continuous Server-Side Multi-Strip Lighting Stream & Scheduler (24/7 Docker/Local)
 // ============================================================================
-const headlessEngine = new LightingEngine();
-let headlessTimer: ReturnType<typeof setInterval> | null = null;
-let headlessFps = 20;
-let headlessFramesSent = 0;
-let headlessActiveRuleName: string | null = null;
-let headlessComboPresetId: string | null = null;
-let headlessComboStepIndex = 0;
-let headlessComboLastSwitchAt = 0;
+interface StripRuntime {
+  engine: LightingEngine;
+  timer: ReturnType<typeof setInterval> | null;
+  fps: number;
+  framesSent: number;
+  activeRuleName: string | null;
+  comboPresetId: string | null;
+  comboStepIndex: number;
+  comboLastSwitchAt: number;
+}
+
+const stripRuntimes = new Map<string, StripRuntime>();
 let lastScheduleEvent: { ruleName: string; action: string; triggeredAt: number } | null = null;
 const triggeredMinuteKeys = new Set<string>();
+
+function getOrCreateRuntime(stripId: string): StripRuntime {
+  let rt = stripRuntimes.get(stripId);
+  if (!rt) {
+    rt = {
+      engine: new LightingEngine(),
+      timer: null,
+      fps: 20,
+      framesSent: 0,
+      activeRuleName: null,
+      comboPresetId: null,
+      comboStepIndex: 0,
+      comboLastSwitchAt: 0,
+    };
+    stripRuntimes.set(stripId, rt);
+  }
+  return rt;
+}
+
+function isAnyStripStreaming(): boolean {
+  for (const rt of stripRuntimes.values()) {
+    if (rt.timer !== null) return true;
+  }
+  return false;
+}
+
+function getTotalFramesSent(): number {
+  let total = 0;
+  for (const rt of stripRuntimes.values()) {
+    total += rt.framesSent;
+  }
+  return total;
+}
 
 function isComboPreset(preset: ScenePreset | null | undefined): boolean {
   return Boolean(
@@ -347,81 +557,131 @@ function resolveServerComboPresets(combo: ScenePreset): ScenePreset[] {
   return resolved;
 }
 
-function syncHeadlessComboStep(now: number, forceInit = false): void {
-  const activeId = serverState.activePresetId;
+function buildStripStatuses(): Record<string, StripRuntimeStatus> {
+  const statuses: Record<string, StripRuntimeStatus> = {};
+  for (const strip of serverState.strips) {
+    const rt = stripRuntimes.get(strip.id);
+    statuses[strip.id] = {
+      id: strip.id,
+      name: strip.name,
+      ip: strip.device.ip,
+      isStreaming: Boolean(rt?.timer),
+      framesSent: rt?.framesSent ?? 0,
+      comboStepIndex: rt?.comboStepIndex ?? strip.comboStepIndex ?? 0,
+      activePresetId: strip.activePresetId,
+      activePresetName: resolvePresetName(strip.activePresetId),
+      activeRuleName: rt?.activeRuleName ?? null,
+    };
+  }
+  return statuses;
+}
+
+function syncStripComboStep(strip: LightStrip, rt: StripRuntime, now: number, forceInit = false): void {
+  const activeId = strip.activePresetId;
   if (!activeId) {
-    headlessComboPresetId = null;
+    rt.comboPresetId = null;
     return;
   }
 
   const activePreset = getAllServerPresets().find((p) => p.id === activeId);
   if (!activePreset || !isComboPreset(activePreset)) {
-    headlessComboPresetId = null;
+    rt.comboPresetId = null;
     return;
   }
 
   const resolved = resolveServerComboPresets(activePreset);
   if (resolved.length < 2) {
-    headlessComboPresetId = null;
+    rt.comboPresetId = null;
     return;
   }
 
   const intervalMs = Math.max(5, Math.min(86400, Number(activePreset.comboIntervalSec) || 60)) * 1000;
 
-  const switchedCombo = headlessComboPresetId !== activePreset.id;
+  const switchedCombo = rt.comboPresetId !== activePreset.id;
   if (forceInit || switchedCombo) {
-    headlessComboPresetId = activePreset.id;
-    headlessComboStepIndex = switchedCombo ? 0 : headlessComboStepIndex % resolved.length;
-    const target = resolved[headlessComboStepIndex];
-    serverState.layers = target.layers;
-    serverState.masterBrightness = target.masterBrightness;
-    headlessComboLastSwitchAt = now;
-    headlessEngine.reset();
+    rt.comboPresetId = activePreset.id;
+    rt.comboStepIndex = switchedCombo ? 0 : rt.comboStepIndex % resolved.length;
+    strip.comboStepIndex = rt.comboStepIndex;
+    const target = resolved[rt.comboStepIndex];
+    strip.layers = target.layers;
+    strip.masterBrightness = target.masterBrightness;
+    rt.comboLastSwitchAt = now;
+    rt.engine.reset();
     return;
   }
 
-  if (now - headlessComboLastSwitchAt >= intervalMs) {
+  if (now - rt.comboLastSwitchAt >= intervalMs) {
     let nextIdx: number;
     if (activePreset.comboShuffle && resolved.length > 1) {
       nextIdx = Math.floor(Math.random() * (resolved.length - 1));
-      if (nextIdx >= headlessComboStepIndex) nextIdx += 1;
+      if (nextIdx >= rt.comboStepIndex) nextIdx += 1;
     } else {
-      nextIdx = (headlessComboStepIndex + 1) % resolved.length;
+      nextIdx = (rt.comboStepIndex + 1) % resolved.length;
     }
-    headlessComboStepIndex = nextIdx;
-    headlessComboLastSwitchAt = now;
+    rt.comboStepIndex = nextIdx;
+    strip.comboStepIndex = nextIdx;
+    rt.comboLastSwitchAt = now;
     const target = resolved[nextIdx];
-    serverState.layers = target.layers;
-    serverState.masterBrightness = target.masterBrightness;
-    headlessEngine.reset();
+    strip.layers = target.layers;
+    strip.masterBrightness = target.masterBrightness;
+    rt.engine.reset();
     console.log(
-      `[Combo Rotation] "${activePreset.name}" -> "${target.name}" (${nextIdx + 1}/${resolved.length})`
+      `[Combo Rotation][${strip.name}] "${activePreset.name}" -> "${target.name}" (${nextIdx + 1}/${resolved.length})`
     );
     recordActivityLog(
       'combo',
       'scene',
       'Combo Rotated',
-      `Combo "${activePreset.name}" switched to "${target.name}" (step ${nextIdx + 1}/${resolved.length}, every ${Math.round(intervalMs / 1000)}s)`
+      `[${strip.name}] Combo "${activePreset.name}" switched to "${target.name}" (step ${nextIdx + 1}/${resolved.length}, every ${Math.round(intervalMs / 1000)}s)`
     );
   }
 }
 
-function stopHeadlessStream(sendDisablePacket = false, persistStop = true): void {
-  if (headlessTimer) {
-    clearInterval(headlessTimer);
-    headlessTimer = null;
+function stopStripStream(stripId: string, sendDisablePacket = false, persistStop = true): void {
+  const rt = stripRuntimes.get(stripId);
+  if (rt) {
+    if (rt.timer) {
+      clearInterval(rt.timer);
+      rt.timer = null;
+    }
+    rt.activeRuleName = null;
+    rt.comboPresetId = null;
   }
-  headlessActiveRuleName = null;
-  headlessComboPresetId = null;
-  if (persistStop && serverState.isStreaming) {
-    serverState.isStreaming = false;
+
+  const strip = serverState.strips.find((s) => s.id === stripId);
+  if (strip) {
+    if (persistStop && strip.isStreaming) {
+      strip.isStreaming = false;
+      serverState.updatedAt = Date.now();
+      savePersistedState();
+    }
+    if (sendDisablePacket && isValidPrivateLanIp(strip.device.ip)) {
+      const pkt = buildRazerEnablePacket(false);
+      const { json } = wrapRazerCommand(pkt);
+      sendUdpPayload(strip.device.ip, json).catch(() => {});
+    }
+  }
+}
+
+function stopAllStripStreams(sendDisablePacket = false, persistStop = true): void {
+  for (const strip of serverState.strips) {
+    stopStripStream(strip.id, sendDisablePacket, false);
+    if (persistStop) {
+      strip.isStreaming = false;
+    }
+  }
+  for (const [id, rt] of stripRuntimes.entries()) {
+    if (rt.timer) {
+      clearInterval(rt.timer);
+      rt.timer = null;
+    }
+    if (!serverState.strips.some((s) => s.id === id)) {
+      stripRuntimes.delete(id);
+    }
+  }
+  if (persistStop) {
     serverState.updatedAt = Date.now();
     savePersistedState();
-  }
-  if (sendDisablePacket && serverState.device && isValidPrivateLanIp(serverState.device.ip)) {
-    const pkt = buildRazerEnablePacket(false);
-    const { json } = wrapRazerCommand(pkt);
-    sendUdpPayload(serverState.device.ip, json).catch(() => {});
   }
 }
 
@@ -432,11 +692,11 @@ function invalidateSolarBrightnessCache(): void {
   cachedSolarBrightness = null;
 }
 
-function getEffectiveServerBrightness(nowMs: number, logTransitions = false): number {
+function getEffectiveStripBrightness(strip: LightStrip, nowMs: number, logTransitions = false): number {
   const sb = serverState.schedule?.solarBrightness;
   if (!sb?.enabled || !serverState.schedule?.location) {
     lastLoggedSolarPhase = null;
-    return serverState.masterBrightness;
+    return strip.masterBrightness;
   }
 
   if (!cachedSolarBrightness || nowMs - cachedSolarBrightness.computedAt >= 5000) {
@@ -461,32 +721,43 @@ function getEffectiveServerBrightness(nowMs: number, logTransitions = false): nu
   return state.brightness;
 }
 
-function attachHeadlessInterval(): void {
-  if (headlessTimer) {
-    clearInterval(headlessTimer);
-    headlessTimer = null;
+function attachStripInterval(stripId: string): void {
+  const strip = serverState.strips.find((s) => s.id === stripId);
+  if (!strip) return;
+  const rt = getOrCreateRuntime(stripId);
+
+  if (rt.timer) {
+    clearInterval(rt.timer);
+    rt.timer = null;
   }
-  const dev = serverState.device;
-  const fps = Math.max(5, Math.min(30, Number(dev?.fps) || 20));
-  headlessFps = fps;
+
+  const fps = Math.max(5, Math.min(30, Number(strip.device.fps) || 20));
+  rt.fps = fps;
   const intervalMs = Math.max(33, Math.round(1000 / fps));
   let lastTs = Date.now();
 
-  headlessTimer = setInterval(() => {
-    const now = Date.now();
-    syncHeadlessComboStep(now, false);
+  rt.timer = setInterval(() => {
+    const currentStrip = serverState.strips.find((s) => s.id === stripId);
+    if (!currentStrip) {
+      stopStripStream(stripId, false, false);
+      stripRuntimes.delete(stripId);
+      return;
+    }
 
-    const currentDev = serverState.device;
-    const currentLayers = serverState.layers;
-    if (!currentDev || !isValidPrivateLanIp(currentDev.ip) || currentLayers.length === 0) {
+    const now = Date.now();
+    syncStripComboStep(currentStrip, rt, now, false);
+
+    const currentDev = currentStrip.device;
+    const currentLayers = currentStrip.layers;
+    if (!isValidPrivateLanIp(currentDev.ip) || currentLayers.length === 0) {
       return;
     }
 
     const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
 
-    const effectiveBrightness = getEffectiveServerBrightness(now, true);
-    const frame = headlessEngine.step(
+    const effectiveBrightness = getEffectiveStripBrightness(currentStrip, now, true);
+    const frame = rt.engine.step(
       dt,
       currentDev.ledCount,
       currentLayers,
@@ -500,83 +771,99 @@ function attachHeadlessInterval(): void {
     const pkt = buildRazerFramePacket(resampled, currentDev.gradientMode);
     sendUdpPayload(currentDev.ip, wrapRazerCommand(pkt).json)
       .then(() => {
-        headlessFramesSent++;
+        rt.framesSent++;
       })
       .catch(() => {});
   }, intervalMs);
 }
 
-async function startHeadlessSceneStream(
+async function startStripSceneStream(
+  stripId: string,
   ruleName: string,
   resetEngine = true
 ): Promise<boolean> {
-  const device = serverState.device;
+  const strip = serverState.strips.find((s) => s.id === stripId);
+  if (!strip) return false;
+  const rt = getOrCreateRuntime(strip.id);
+
   // Ensure combo preset initializes its active step layers before starting
-  syncHeadlessComboStep(Date.now(), resetEngine);
+  syncStripComboStep(strip, rt, Date.now(), resetEngine);
 
-  const layers = serverState.layers;
-  if (!device || !isValidPrivateLanIp(device.ip) || layers.length === 0) return false;
+  if (!isValidPrivateLanIp(strip.device.ip) || strip.layers.length === 0) return false;
 
-  stopHeadlessStream(false, false);
+  stopStripStream(strip.id, false, false);
   if (resetEngine) {
-    headlessEngine.reset();
+    rt.engine.reset();
   }
-  // Re-bind combo tracking after stopHeadlessStream cleared headlessComboPresetId
-  syncHeadlessComboStep(Date.now(), false);
+  syncStripComboStep(strip, rt, Date.now(), false);
 
-  headlessActiveRuleName = ruleName;
-  serverState.isStreaming = true;
+  rt.activeRuleName = ruleName;
+  strip.isStreaming = true;
   serverState.updatedAt = Date.now();
   savePersistedState();
 
   // Power on and enable Razer mode
-  await sendUdpPayload(device.ip, buildPowerCommand(true)).catch(() => {});
+  await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
   const enablePkt = buildRazerEnablePacket(true);
-  await sendUdpPayload(device.ip, wrapRazerCommand(enablePkt).json).catch(() => {});
+  await sendUdpPayload(strip.device.ip, wrapRazerCommand(enablePkt).json).catch(() => {});
 
-  attachHeadlessInterval();
+  attachStripInterval(strip.id);
 
   console.log(
-    `[Server Stream] Streaming "${ruleName}" -> ${device.ip}:4003 (${headlessFps} FPS, ${device.ledCount} LEDs)`
+    `[Server Stream][${strip.name}] Streaming "${ruleName}" -> ${strip.device.ip}:4003 (${rt.fps} FPS, ${strip.device.ledCount} LEDs)`
   );
   return true;
 }
 
-// Log server startup & auto-resume stream on container boot if it was active when stopped
+// Log server startup & auto-resume all strips that were streaming when stopped
 {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
-  const activeName = resolvePresetName(serverState.activePresetId);
+  const activeStreamingCount = serverState.strips.filter((s) => s.isStreaming).length;
   recordActivityLog(
     'system',
     'system',
     'Server Started',
-    `Timezone: ${tz} · Active preset: "${activeName}" · Saved streaming: ${serverState.isStreaming ? 'Yes' : 'No'}`
+    `Timezone: ${tz} · ${serverState.strips.length} light ${serverState.strips.length === 1 ? 'strip' : 'strips'} configured · Saved streaming: ${activeStreamingCount}`
   );
 }
 
-if (
-  !isCloudHosted &&
-  serverState.isStreaming &&
-  serverState.device &&
-  isValidPrivateLanIp(serverState.device.ip) &&
-  serverState.layers.length > 0
-) {
-  setTimeout(() => {
-    const activeName = resolvePresetName(serverState.activePresetId);
-    const ip = serverState.device?.ip || 'unknown';
-    recordActivityLog(
-      'system',
-      'stream',
-      'Auto-Resumed Stream',
-      `Resumed "${activeName}" (${serverState.masterBrightness}% brightness) to ${ip} after server restart`
-    );
-    startHeadlessSceneStream('Resumed Server Stream', true).catch(() => {});
-  }, 800);
+if (!isCloudHosted) {
+  const stripsToResume = serverState.strips.filter(
+    (s) => s.isStreaming && isValidPrivateLanIp(s.device.ip) && s.layers.length > 0
+  );
+  if (stripsToResume.length > 0) {
+    setTimeout(() => {
+      for (const strip of stripsToResume) {
+        const activeName = resolvePresetName(strip.activePresetId);
+        recordActivityLog(
+          'system',
+          'stream',
+          'Auto-Resumed Stream',
+          `[${strip.name}] Resumed "${activeName}" (${strip.masterBrightness}% brightness) to ${strip.device.ip} after server restart`
+        );
+        startStripSceneStream(strip.id, 'Resumed Server Stream', true).catch(() => {});
+      }
+    }, 800);
+  }
+}
+
+function resolveTargetStripsForRule(rule: ScheduleRule): LightStrip[] {
+  const ids = Array.isArray(rule.targetStripIds)
+    ? rule.targetStripIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  if (ids.length === 0) {
+    return serverState.strips;
+  }
+  const idSet = new Set(ids);
+  const matched = serverState.strips.filter((s) => idSet.has(s.id));
+  return matched;
 }
 
 async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
-  const device = serverState.device;
-  if (!device || !isValidPrivateLanIp(device.ip)) return;
+  const targetStrips = resolveTargetStripsForRule(rule).filter((s) =>
+    isValidPrivateLanIp(s.device.ip)
+  );
+  if (targetStrips.length === 0) return;
 
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
   lastScheduleEvent = {
@@ -585,28 +872,34 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
     triggeredAt: Date.now(),
   };
 
+  const targetNames = targetStrips.map((s) => `${s.name} (${s.device.ip})`).join(', ');
+
   if (rule.action === 'turn_off') {
-    stopHeadlessStream(true, true);
-    await sendUdpPayload(device.ip, buildPowerCommand(false)).catch(() => {});
-    console.log(`[Scheduler] Executed "${rule.name}" -> Turned OFF ${device.ip}`);
+    for (const strip of targetStrips) {
+      stopStripStream(strip.id, true, true);
+      await sendUdpPayload(strip.device.ip, buildPowerCommand(false)).catch(() => {});
+    }
+    console.log(`[Scheduler] Executed "${rule.name}" -> Turned OFF ${targetNames}`);
     recordActivityLog(
       'schedule',
       'power',
       'Scheduled Turn Off',
-      `Rule "${rule.name}" stopped stream and turned OFF ${device.ip} (${tz})`
+      `Rule "${rule.name}" stopped stream and turned OFF ${targetNames} (${tz})`
     );
     return;
   }
 
   if (rule.action === 'turn_on') {
-    stopHeadlessStream(true, true);
-    await sendUdpPayload(device.ip, buildPowerCommand(true)).catch(() => {});
-    console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON ${device.ip}`);
+    for (const strip of targetStrips) {
+      stopStripStream(strip.id, true, true);
+      await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+    }
+    console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON ${targetNames}`);
     recordActivityLog(
       'schedule',
       'power',
       'Scheduled Turn On',
-      `Rule "${rule.name}" turned ON ${device.ip} (${tz})`
+      `Rule "${rule.name}" turned ON ${targetNames} (${tz})`
     );
     return;
   }
@@ -617,32 +910,38 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
       rule.presetId !== 'current'
         ? allPresets.find((p) => p.id === rule.presetId)
         : null;
-    if (preset) {
-      serverState.activePresetId = preset.id;
-      if (isComboPreset(preset)) {
-        headlessComboPresetId = null;
-        headlessComboStepIndex = 0;
-        const resolved = resolveServerComboPresets(preset);
-        if (resolved.length > 0) {
-          serverState.layers = resolved[0].layers;
-          serverState.masterBrightness = resolved[0].masterBrightness;
-        } else if (preset.layers.length > 0) {
-          serverState.layers = preset.layers;
-          serverState.masterBrightness = preset.masterBrightness;
+
+    for (const strip of targetStrips) {
+      const rt = getOrCreateRuntime(strip.id);
+      if (preset) {
+        strip.activePresetId = preset.id;
+        if (isComboPreset(preset)) {
+          rt.comboPresetId = null;
+          rt.comboStepIndex = 0;
+          strip.comboStepIndex = 0;
+          const resolved = resolveServerComboPresets(preset);
+          if (resolved.length > 0) {
+            strip.layers = resolved[0].layers;
+            strip.masterBrightness = resolved[0].masterBrightness;
+          } else if (preset.layers.length > 0) {
+            strip.layers = preset.layers;
+            strip.masterBrightness = preset.masterBrightness;
+          }
+        } else {
+          strip.layers = preset.layers;
+          strip.masterBrightness = preset.masterBrightness;
         }
-      } else {
-        serverState.layers = preset.layers;
-        serverState.masterBrightness = preset.masterBrightness;
       }
+      await startStripSceneStream(strip.id, rule.name, true);
     }
-    const presetName = preset ? preset.name : resolvePresetName(serverState.activePresetId);
+
+    const presetName = preset ? preset.name : 'Current Strip Scene';
     recordActivityLog(
       'schedule',
       'schedule',
       'Scheduled Scene Started',
-      `Rule "${rule.name}" loaded "${presetName}" (${serverState.masterBrightness}%) and started streaming to ${device.ip} (${tz})`
+      `Rule "${rule.name}" loaded "${presetName}" and started streaming to ${targetNames} (${tz})`
     );
-    await startHeadlessSceneStream(rule.name, true);
   }
 }
 
@@ -725,6 +1024,15 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
         typeof r.fixedTime === 'string' && /^\d{1,2}:\d{2}$/.test(r.fixedTime.trim())
           ? r.fixedTime.trim()
           : '22:30';
+      const targetStripIds = Array.isArray(r.targetStripIds)
+        ? Array.from(
+            new Set(
+              r.targetStripIds
+                .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+                .map((id) => id.trim().slice(0, 64))
+            )
+          ).slice(0, MAX_STRIPS)
+        : [];
 
       return {
         id: typeof r.id === 'string' && r.id.trim() ? r.id.slice(0, 64) : `rule-${idx}`,
@@ -739,6 +1047,7 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
         fixedTime,
         action,
         presetId: typeof r.presetId === 'string' ? r.presetId.slice(0, 64) : 'current',
+        targetStripIds,
       };
     });
 
@@ -756,24 +1065,6 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
     solarBrightness: normalizeSolarBrightness(
       obj.solarBrightness as Partial<SolarBrightnessConfig> | null | undefined
     ),
-  };
-}
-
-function sanitizeDeviceConfig(rawDevice: unknown, fallback: DeviceConfig | null): DeviceConfig | null {
-  if (!rawDevice || typeof rawDevice !== 'object') return fallback;
-  const d = rawDevice as Record<string, unknown>;
-  return {
-    ip: typeof d.ip === 'string' ? d.ip.trim().slice(0, 32) : fallback?.ip || '192.168.1.50',
-    port: GOVEE_UDP_PORT,
-    kitId: typeof d.kitId === 'string' ? d.kitId.slice(0, 32) : fallback?.kitId || 'h805b-100',
-    ledCount: Math.max(1, Math.min(255, Math.round(Number(d.ledCount) || 72))),
-    razerOutputCount: Math.max(
-      1,
-      Math.min(255, Math.round(Number(d.razerOutputCount) || 72))
-    ),
-    gradientMode: Boolean(d.gradientMode),
-    fps: Math.max(5, Math.min(30, Math.round(Number(d.fps) || 20))),
-    reverseOrder: Boolean(d.reverseOrder),
   };
 }
 
@@ -844,20 +1135,25 @@ function mergeCustomPresets(existing: ScenePreset[], incoming: unknown): ScenePr
 }
 
 // ============================================================================
-// Schedule, Global Presets & Persistence API Routes
+// Schedule, Multi-Strip, Global Presets & Persistence API Routes
 // ============================================================================
 app.get('/api/schedule/state', (_req, res) => {
+  const selected = getSelectedStrip();
+  const selectedRt = stripRuntimes.get(selected.id);
+  const anyStreaming = isAnyStripStreaming();
   res.json({
     ok: true,
     isCloudHosted,
     serverTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     serverTime: new Date().toISOString(),
-    headlessStreaming: Boolean(headlessTimer),
-    isStreaming: Boolean(headlessTimer),
-    framesSent: headlessFramesSent,
-    headlessActiveRuleName,
-    comboStepIndex: headlessComboStepIndex,
-    activePresetName: resolvePresetName(serverState.activePresetId),
+    headlessStreaming: anyStreaming,
+    isStreaming: Boolean(selectedRt?.timer),
+    framesSent: selectedRt?.framesSent ?? 0,
+    totalFramesSent: getTotalFramesSent(),
+    headlessActiveRuleName: selectedRt?.activeRuleName ?? null,
+    comboStepIndex: selectedRt?.comboStepIndex ?? selected.comboStepIndex ?? 0,
+    activePresetName: resolvePresetName(selected.activePresetId),
+    stripStatuses: buildStripStatuses(),
     lastScheduleEvent,
     persisted: serverState.updatedAt > 0,
     state: serverState,
@@ -865,14 +1161,19 @@ app.get('/api/schedule/state', (_req, res) => {
 });
 
 app.get('/api/logs', (_req, res) => {
+  const selected = getSelectedStrip();
+  const anyStreaming = isAnyStripStreaming();
+  const activeCount = serverState.strips.filter((s) => Boolean(stripRuntimes.get(s.id)?.timer)).length;
   res.json({
     ok: true,
     serverTimezone: Intl.DateTimeFormat().resolvedOptions().timeZone,
     serverTime: new Date().toISOString(),
-    isStreaming: Boolean(headlessTimer),
-    activePresetId: serverState.activePresetId,
-    activePresetName: resolvePresetName(serverState.activePresetId),
-    deviceIp: serverState.device?.ip || null,
+    isStreaming: anyStreaming,
+    activeStreamingCount: activeCount,
+    stripCount: serverState.strips.length,
+    activePresetId: selected.activePresetId,
+    activePresetName: resolvePresetName(selected.activePresetId),
+    deviceIp: selected.device.ip || null,
     logs: serverState.activityLogs,
   });
 });
@@ -919,11 +1220,101 @@ app.post('/api/schedule/sync', (req, res) => {
     invalidateSolarBrightnessCache();
   }
 
-  const device = sanitizeDeviceConfig(req.body?.device, serverState.device);
+  // Merge multi-strip metadata (additions, renames, deletions, device configs) without clobbering existing live scenes
+  if (Array.isArray(req.body?.stripsMeta) && req.body.stripsMeta.length > 0) {
+    const existingById = new Map(serverState.strips.map((s) => [s.id, s]));
+    const nextStrips: LightStrip[] = [];
+    const seenIds = new Set<string>();
+
+    for (let i = 0; i < req.body.stripsMeta.length && nextStrips.length < MAX_STRIPS; i++) {
+      const rawItem = req.body.stripsMeta[i];
+      if (!rawItem || typeof rawItem !== 'object') continue;
+      const obj = rawItem as Record<string, unknown>;
+      const id =
+        typeof obj.id === 'string' && obj.id.trim()
+          ? obj.id.trim().slice(0, 64)
+          : `strip-${i + 1}`;
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
+
+      const existing = existingById.get(id);
+      if (existing) {
+        const nextName =
+          typeof obj.name === 'string' && obj.name.trim()
+            ? obj.name.trim().slice(0, 48)
+            : existing.name;
+        const nextDevice = sanitizeDeviceConfigStrict(obj.device, existing.device);
+        const fpsChanged = nextDevice.fps !== existing.device.fps;
+        existing.name = nextName;
+        existing.device = nextDevice;
+        nextStrips.push(existing);
+
+        const rt = stripRuntimes.get(existing.id);
+        if (rt?.timer && fpsChanged) {
+          attachStripInterval(existing.id);
+        }
+      } else {
+        const created = sanitizeLightStrip(rawItem, i);
+        if (created) {
+          created.isStreaming = false;
+          nextStrips.push(created);
+        }
+      }
+    }
+
+    if (nextStrips.length > 0) {
+      // Stop and clean up any removed strips
+      const nextIdSet = new Set(nextStrips.map((s) => s.id));
+      for (const oldStrip of serverState.strips) {
+        if (!nextIdSet.has(oldStrip.id)) {
+          stopStripStream(oldStrip.id, true, false);
+          stripRuntimes.delete(oldStrip.id);
+        }
+      }
+      serverState.strips = nextStrips;
+    }
+  }
+
+  if (
+    typeof req.body?.selectedStripId === 'string' &&
+    serverState.strips.some((s) => s.id === req.body.selectedStripId)
+  ) {
+    serverState.selectedStripId = req.body.selectedStripId;
+  }
+
+  const targetStrip = getStripById(
+    typeof req.body?.stripId === 'string' ? req.body.stripId : serverState.selectedStripId
+  );
+  const targetRt = getOrCreateRuntime(targetStrip.id);
+
+  // Legacy single-strip device update or targeted strip device update
+  if (req.body?.device) {
+    const nextDev = sanitizeDeviceConfigStrict(req.body.device, targetStrip.device);
+    const fpsChanged = nextDev.fps !== targetStrip.device.fps;
+    targetStrip.device = nextDev;
+    if (targetRt.timer && fpsChanged) {
+      attachStripInterval(targetStrip.id);
+    }
+  }
+
   const incomingLayersProvided = Array.isArray(req.body?.layers) && req.body.layers.length > 0;
-  const nextLayers = incomingLayersProvided
-    ? req.body.layers.slice(0, 16)
-    : serverState.layers;
+  if (incomingLayersProvided) {
+    targetStrip.layers = req.body.layers
+      .slice(0, 16)
+      .map((l: EffectLayer) => normalizeLayerColors(l));
+  }
+
+  const prevActivePresetId = targetStrip.activePresetId;
+  if (typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null) {
+    targetStrip.activePresetId =
+      typeof req.body.activePresetId === 'string'
+        ? req.body.activePresetId.slice(0, 64)
+        : null;
+  }
+
+  if (typeof req.body?.masterBrightness === 'number' && Number.isFinite(req.body.masterBrightness)) {
+    targetStrip.masterBrightness = Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)));
+  }
 
   const nextCustomPresets = Array.isArray(req.body?.customPresets)
     ? mergeCustomPresets(serverState.customPresets, req.body.customPresets)
@@ -931,77 +1322,64 @@ app.post('/api/schedule/sync', (req, res) => {
 
   const incomingPalette = sanitizeColorPalette(req.body?.colorPalette);
 
-  const prevActivePresetId = serverState.activePresetId;
-  const nextActivePresetId =
-    typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null
-      ? req.body.activePresetId
-      : serverState.activePresetId;
-
-  const nextMasterBrightness =
-    typeof req.body?.masterBrightness === 'number'
-      ? Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)))
-      : serverState.masterBrightness;
-
   serverState = {
     ...serverState,
     schedule,
-    device,
-    layers: nextLayers,
-    masterBrightness: nextMasterBrightness,
-    activePresetId: nextActivePresetId,
     customPresets: nextCustomPresets,
     colorPalette: incomingPalette ?? serverState.colorPalette,
     updatedAt: Date.now(),
   };
 
-  // Keep headless combo timer aligned when browser switches combo or advances step
+  // Keep per-strip combo timer aligned when browser switches combo or advances step
   if (typeof req.body?.comboStepIndex === 'number' && Number.isFinite(req.body.comboStepIndex)) {
     const incomingStep = Math.max(0, Math.floor(req.body.comboStepIndex));
     if (
-      nextActivePresetId !== prevActivePresetId ||
-      incomingStep !== headlessComboStepIndex
+      targetStrip.activePresetId !== prevActivePresetId ||
+      incomingStep !== targetRt.comboStepIndex
     ) {
-      headlessComboPresetId = nextActivePresetId;
-      headlessComboStepIndex = incomingStep;
-      headlessComboLastSwitchAt = Date.now();
+      targetRt.comboPresetId = targetStrip.activePresetId;
+      targetRt.comboStepIndex = incomingStep;
+      targetStrip.comboStepIndex = incomingStep;
+      targetRt.comboLastSwitchAt = Date.now();
     }
-  } else if (nextActivePresetId !== prevActivePresetId) {
-    headlessComboPresetId = null;
-    headlessComboStepIndex = 0;
+  } else if (targetStrip.activePresetId !== prevActivePresetId) {
+    targetRt.comboPresetId = null;
+    targetRt.comboStepIndex = 0;
+    targetStrip.comboStepIndex = 0;
   }
 
   if (req.body?.resetEngine === true) {
-    headlessEngine.reset();
+    targetRt.engine.reset();
   }
 
   // Record meaningful activity logs without spamming on every slider pixel
   const syncReason = typeof req.body?.reason === 'string' ? req.body.reason : '';
-  const targetIp = serverState.device?.ip || 'unconfigured';
-  const activeName = resolvePresetName(serverState.activePresetId);
+  const targetIp = targetStrip.device.ip || 'unconfigured';
+  const activeName = resolvePresetName(targetStrip.activePresetId);
 
   if (syncReason === 'go_live') {
     recordActivityLog(
       'user',
       'scene',
       'Pushed Draft Scene Live',
-      `Applied "${activeName}" (${nextLayers.length} layers, ${nextMasterBrightness}% brightness) to live stream (${targetIp})`,
+      `[${targetStrip.name}] Applied "${activeName}" (${targetStrip.layers.length} layers, ${targetStrip.masterBrightness}% brightness) to live stream (${targetIp})`,
       { persist: false }
     );
-  } else if (incomingLayersProvided || nextActivePresetId !== prevActivePresetId) {
-    if (nextActivePresetId !== prevActivePresetId) {
+  } else if (incomingLayersProvided || targetStrip.activePresetId !== prevActivePresetId) {
+    if (targetStrip.activePresetId !== prevActivePresetId) {
       recordActivityLog(
         'user',
         'scene',
         'Switched Live Preset',
-        `Loaded "${activeName}" (${nextMasterBrightness}% brightness) while ${headlessTimer ? `streaming to ${targetIp}` : 'idle'}`,
+        `[${targetStrip.name}] Loaded "${activeName}" (${targetStrip.masterBrightness}% brightness) while ${targetRt.timer ? `streaming to ${targetIp}` : 'idle'}`,
         { persist: false }
       );
-    } else if (headlessTimer) {
+    } else if (targetRt.timer) {
       recordActivityLog(
         'user',
         'scene',
         'Updated Live Scene',
-        `Live Sync edited "${activeName}" (${nextLayers.length} layers, ${nextMasterBrightness}% brightness) on ${targetIp}`,
+        `[${targetStrip.name}] Live Sync edited "${activeName}" (${targetStrip.layers.length} layers, ${targetStrip.masterBrightness}% brightness) on ${targetIp}`,
         { coalesceMs: 3000, persist: false }
       );
     }
@@ -1038,28 +1416,42 @@ app.post('/api/schedule/sync', (req, res) => {
     );
   }
 
-  // If server stream is currently active and FPS changed, update interval timing smoothly
-  if (headlessTimer && device && device.fps !== headlessFps) {
-    attachHeadlessInterval();
-  }
-
   savePersistedState();
+  const anyStreaming = isAnyStripStreaming();
   res.json({
     ok: true,
     updatedAt: serverState.updatedAt,
-    headlessStreaming: Boolean(headlessTimer),
-    isStreaming: Boolean(headlessTimer),
-    framesSent: headlessFramesSent,
+    headlessStreaming: anyStreaming,
+    isStreaming: Boolean(targetRt.timer),
+    framesSent: targetRt.framesSent,
+    stripStatuses: buildStripStatuses(),
     customPresets: serverState.customPresets,
     colorPalette: serverState.colorPalette,
   });
 });
 
-app.post('/api/schedule/stop-headless', (_req, res) => {
-  const ip = serverState.device?.ip || 'unknown';
-  stopHeadlessStream(true, true);
-  recordActivityLog('user', 'stream', 'Stopped Background Stream', `Stopped headless stream to ${ip}`);
-  res.json({ ok: true, headlessStreaming: false, isStreaming: false });
+app.post('/api/schedule/stop-headless', (req, res) => {
+  const stripId = typeof req.body?.stripId === 'string' ? req.body.stripId : null;
+  if (stripId) {
+    const strip = getStripById(stripId);
+    stopStripStream(strip.id, true, true);
+    recordActivityLog(
+      'user',
+      'stream',
+      'Stopped Background Stream',
+      `[${strip.name}] Stopped headless stream to ${strip.device.ip}`
+    );
+  } else {
+    stopAllStripStreams(true, true);
+    recordActivityLog('user', 'stream', 'Stopped Background Streams', 'Stopped all headless streams');
+  }
+  const anyStreaming = isAnyStripStreaming();
+  res.json({
+    ok: true,
+    headlessStreaming: anyStreaming,
+    isStreaming: anyStreaming,
+    stripStatuses: buildStripStatuses(),
+  });
 });
 
 // Dedicated global color palette endpoint (persisted on server for all browsers)
@@ -1147,41 +1539,74 @@ app.delete('/api/presets/:id', (req, res) => {
 
 // Health check
 app.get('/api/govee/health', (_req, res) => {
+  const selected = getSelectedStrip();
+  const selectedRt = stripRuntimes.get(selected.id);
+  const anyStreaming = isAnyStripStreaming();
   res.json({
     ok: true,
     udpPort: GOVEE_UDP_PORT,
     isCloudHosted,
-    headlessStreaming: Boolean(headlessTimer),
-    isStreaming: Boolean(headlessTimer),
-    framesSent: headlessFramesSent,
-    headlessActiveRuleName,
+    headlessStreaming: anyStreaming,
+    isStreaming: Boolean(selectedRt?.timer),
+    framesSent: selectedRt?.framesSent ?? 0,
+    totalFramesSent: getTotalFramesSent(),
+    headlessActiveRuleName: selectedRt?.activeRuleName ?? null,
+    stripStatuses: buildStripStatuses(),
   });
 });
 
-// Start continuous server-side Razer UDP streaming (continues running when browser tab is closed)
+// Start continuous server-side Razer UDP streaming for a specific strip (other strips keep streaming!)
 app.post('/api/govee/stream/start', async (req, res) => {
-  if (req.body?.device) {
-    serverState.device = sanitizeDeviceConfig(req.body.device, serverState.device);
+  const requestedId =
+    typeof req.body?.stripId === 'string' && req.body.stripId.trim()
+      ? req.body.stripId.trim().slice(0, 64)
+      : serverState.selectedStripId;
+
+  let strip = serverState.strips.find((s) => s.id === requestedId);
+  if (!strip && typeof req.body?.stripId === 'string' && serverState.strips.length < MAX_STRIPS) {
+    strip = createDefaultStrip({
+      id: requestedId,
+      name:
+        typeof req.body?.stripName === 'string' && req.body.stripName.trim()
+          ? req.body.stripName.trim().slice(0, 48)
+          : `Light Strip ${serverState.strips.length + 1}`,
+    });
+    serverState.strips.push(strip);
   }
-  if (Array.isArray(req.body?.layers) && req.body.layers.length > 0) {
-    serverState.layers = req.body.layers.slice(0, 16);
-  }
-  if (typeof req.body?.masterBrightness === 'number') {
-    serverState.masterBrightness = Math.max(
-      5,
-      Math.min(100, Math.round(req.body.masterBrightness))
-    );
-  }
-  if (typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null) {
-    serverState.activePresetId = req.body.activePresetId;
-  }
-  if (typeof req.body?.comboStepIndex === 'number' && Number.isFinite(req.body.comboStepIndex)) {
-    headlessComboPresetId = serverState.activePresetId;
-    headlessComboStepIndex = Math.max(0, Math.floor(req.body.comboStepIndex));
-    headlessComboLastSwitchAt = Date.now();
+  if (!strip) {
+    strip = getSelectedStrip();
   }
 
-  const ip = validateTargetIp(serverState.device?.ip);
+  const rt = getOrCreateRuntime(strip.id);
+
+  if (typeof req.body?.stripName === 'string' && req.body.stripName.trim()) {
+    strip.name = req.body.stripName.trim().slice(0, 48);
+  }
+  if (req.body?.device) {
+    strip.device = sanitizeDeviceConfigStrict(req.body.device, strip.device);
+  }
+  if (Array.isArray(req.body?.layers) && req.body.layers.length > 0) {
+    strip.layers = req.body.layers
+      .slice(0, 16)
+      .map((l: EffectLayer) => normalizeLayerColors(l));
+  }
+  if (typeof req.body?.masterBrightness === 'number' && Number.isFinite(req.body.masterBrightness)) {
+    strip.masterBrightness = Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)));
+  }
+  if (typeof req.body?.activePresetId === 'string' || req.body?.activePresetId === null) {
+    strip.activePresetId =
+      typeof req.body.activePresetId === 'string'
+        ? req.body.activePresetId.slice(0, 64)
+        : null;
+  }
+  if (typeof req.body?.comboStepIndex === 'number' && Number.isFinite(req.body.comboStepIndex)) {
+    rt.comboPresetId = strip.activePresetId;
+    rt.comboStepIndex = Math.max(0, Math.floor(req.body.comboStepIndex));
+    strip.comboStepIndex = rt.comboStepIndex;
+    rt.comboLastSwitchAt = Date.now();
+  }
+
+  const ip = validateTargetIp(strip.device.ip);
   if (!ip) {
     res.status(400).json({
       error: 'Enter a valid private LAN IPv4 address (192.168.x.x, 10.x.x.x, or 172.16-31.x.x).',
@@ -1194,8 +1619,8 @@ app.post('/api/govee/stream/start', async (req, res) => {
       ? req.body.label.trim().slice(0, 60)
       : 'Live Studio Stream';
 
-  headlessFramesSent = 0;
-  const started = await startHeadlessSceneStream(label, true);
+  rt.framesSent = 0;
+  const started = await startStripSceneStream(strip.id, label, true);
   if (!started) {
     res.status(400).json({ error: 'Unable to start server stream. Check IP and active layers.' });
     return;
@@ -1205,28 +1630,53 @@ app.post('/api/govee/stream/start', async (req, res) => {
     'user',
     'stream',
     'Started LAN Stream',
-    `${label} · Preset: "${resolvePresetName(serverState.activePresetId)}" (${serverState.masterBrightness}%) -> ${ip}`
+    `[${strip.name}] ${label} · Preset: "${resolvePresetName(strip.activePresetId)}" (${strip.masterBrightness}%) -> ${ip}`
   );
 
   res.json({
     ok: true,
+    stripId: strip.id,
     ip,
     isStreaming: true,
-    headlessStreaming: true,
-    framesSent: headlessFramesSent,
+    headlessStreaming: isAnyStripStreaming(),
+    framesSent: rt.framesSent,
+    stripStatuses: buildStripStatuses(),
   });
 });
 
-// Stop continuous server-side Razer UDP streaming
-app.post('/api/govee/stream/stop', (_req, res) => {
-  const ip = serverState.device?.ip || 'unknown';
-  stopHeadlessStream(true, true);
-  recordActivityLog('user', 'stream', 'Stopped LAN Stream', `Stopped continuous stream to ${ip}`);
+// Stop continuous server-side Razer UDP streaming for one strip (or all if all === true)
+app.post('/api/govee/stream/stop', (req, res) => {
+  if (req.body?.all === true) {
+    stopAllStripStreams(true, true);
+    recordActivityLog('user', 'stream', 'Stopped All LAN Streams', 'Stopped all continuous streams');
+    res.json({
+      ok: true,
+      isStreaming: false,
+      headlessStreaming: false,
+      framesSent: 0,
+      stripStatuses: buildStripStatuses(),
+    });
+    return;
+  }
+
+  const strip = getStripById(
+    typeof req.body?.stripId === 'string' ? req.body.stripId : serverState.selectedStripId
+  );
+  const rt = stripRuntimes.get(strip.id);
+  stopStripStream(strip.id, true, true);
+  recordActivityLog(
+    'user',
+    'stream',
+    'Stopped LAN Stream',
+    `[${strip.name}] Stopped continuous stream to ${strip.device.ip}`
+  );
   res.json({
     ok: true,
+    stripId: strip.id,
     isStreaming: false,
-    headlessStreaming: false,
-    framesSent: headlessFramesSent,
+    headlessStreaming: isAnyStripStreaming(),
+    framesSent: rt?.framesSent ?? 0,
+    stripStatuses: buildStripStatuses(),
   });
 });
 
@@ -1386,8 +1836,14 @@ app.post('/api/govee/razer-mode', async (req, res) => {
     return;
   }
 
-  // Stop any headless scheduled stream if user takes manual control
-  stopHeadlessStream(false);
+  // Stop only the matching strip's headless stream (never unrelated strips)
+  const matchingStrips =
+    typeof req.body?.stripId === 'string'
+      ? serverState.strips.filter((s) => s.id === req.body.stripId)
+      : serverState.strips.filter((s) => s.device.ip === ip);
+  for (const s of matchingStrips) {
+    stopStripStream(s.id, false, true);
+  }
 
   const enabled = Boolean(req.body?.enabled);
   const packet = buildRazerEnablePacket(enabled);
@@ -1408,6 +1864,7 @@ app.post('/api/govee/razer-mode', async (req, res) => {
       bytesSent,
       pt,
       hex: bytesToHex(packet),
+      stripStatuses: buildStripStatuses(),
     });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'UDP transmission failed';
@@ -1429,8 +1886,18 @@ app.post('/api/govee/power', async (req, res) => {
   }
 
   const on = Boolean(req.body?.on);
-  const wasStreaming = Boolean(headlessTimer);
-  if (!on) stopHeadlessStream(false);
+  const matchingStrips =
+    typeof req.body?.stripId === 'string'
+      ? serverState.strips.filter((s) => s.id === req.body.stripId)
+      : serverState.strips.filter((s) => s.device.ip === ip);
+
+  let wasStreaming = false;
+  if (!on) {
+    for (const s of matchingStrips) {
+      if (stripRuntimes.get(s.id)?.timer) wasStreaming = true;
+      stopStripStream(s.id, false, true);
+    }
+  }
   const json = buildPowerCommand(on);
 
   try {
@@ -1441,7 +1908,7 @@ app.post('/api/govee/power', async (req, res) => {
       on ? 'Turned Lights On' : 'Turned Lights Off',
       `Sent Power ${on ? 'ON' : 'OFF'} to ${ip}${!on && wasStreaming ? ' (stopped active stream)' : ''}`
     );
-    res.json({ ok: true, ip, on, bytesSent });
+    res.json({ ok: true, ip, on, bytesSent, stripStatuses: buildStripStatuses() });
   } catch (err) {
     const message = err instanceof Error ? err.message : 'UDP transmission failed';
     recordActivityLog('system', 'error', 'Power Command Failed', `${ip}: ${message}`);
