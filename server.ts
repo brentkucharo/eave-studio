@@ -28,8 +28,11 @@ import {
 } from './src/engine/presets.ts';
 import {
   calculateSolarBrightness,
+  computeFadeInBrightness,
+  getRuleFadeInMinutes,
+  isStripAffectedBySolarBrightness,
   normalizeSolarBrightness,
-  resolveRuleTimeForDate,
+  resolveRuleStartTimeForDate,
   type SolarBrightnessState,
 } from './src/engine/solarCalc.ts';
 import type {
@@ -479,6 +482,13 @@ function validateTargetIp(ip: unknown): string | null {
 // ============================================================================
 // Continuous Server-Side Multi-Strip Lighting Stream & Scheduler (24/7 Docker/Local)
 // ============================================================================
+interface ActiveFadeIn {
+  startMs: number;
+  endMs: number;
+  targetBrightness: number;
+  ruleName: string;
+}
+
 interface StripRuntime {
   engine: LightingEngine;
   timer: ReturnType<typeof setInterval> | null;
@@ -488,6 +498,8 @@ interface StripRuntime {
   comboPresetId: string | null;
   comboStepIndex: number;
   comboLastSwitchAt: number;
+  fadeIn: ActiveFadeIn | null;
+  hardwareFadeTimer: ReturnType<typeof setInterval> | null;
 }
 
 const stripRuntimes = new Map<string, StripRuntime>();
@@ -506,6 +518,8 @@ function getOrCreateRuntime(stripId: string): StripRuntime {
       comboPresetId: null,
       comboStepIndex: 0,
       comboLastSwitchAt: 0,
+      fadeIn: null,
+      hardwareFadeTimer: null,
     };
     stripRuntimes.set(stripId, rt);
   }
@@ -644,6 +658,11 @@ function stopStripStream(stripId: string, sendDisablePacket = false, persistStop
       clearInterval(rt.timer);
       rt.timer = null;
     }
+    if (rt.hardwareFadeTimer) {
+      clearInterval(rt.hardwareFadeTimer);
+      rt.hardwareFadeTimer = null;
+    }
+    rt.fadeIn = null;
     rt.activeRuleName = null;
     rt.comboPresetId = null;
   }
@@ -675,6 +694,11 @@ function stopAllStripStreams(sendDisablePacket = false, persistStop = true): voi
       clearInterval(rt.timer);
       rt.timer = null;
     }
+    if (rt.hardwareFadeTimer) {
+      clearInterval(rt.hardwareFadeTimer);
+      rt.hardwareFadeTimer = null;
+    }
+    rt.fadeIn = null;
     if (!serverState.strips.some((s) => s.id === id)) {
       stripRuntimes.delete(id);
     }
@@ -692,10 +716,44 @@ function invalidateSolarBrightnessCache(): void {
   cachedSolarBrightness = null;
 }
 
-function getEffectiveStripBrightness(strip: LightStrip, nowMs: number, logTransitions = false): number {
+function getEffectiveStripBrightness(
+  strip: LightStrip,
+  rt: StripRuntime,
+  nowMs: number,
+  logTransitions = false
+): number {
+  if (rt.fadeIn) {
+    if (nowMs >= rt.fadeIn.endMs) {
+      const target = rt.fadeIn.targetBrightness;
+      const ruleName = rt.fadeIn.ruleName;
+      rt.fadeIn = null;
+      strip.masterBrightness = target;
+      savePersistedState();
+      if (logTransitions) {
+        recordActivityLog(
+          'schedule',
+          'scene',
+          'Fade-In Completed',
+          `[${strip.name}] "${ruleName}" reached ${target}% brightness`
+        );
+      }
+      return target;
+    }
+    return computeFadeInBrightness(
+      nowMs,
+      rt.fadeIn.startMs,
+      rt.fadeIn.endMs,
+      rt.fadeIn.targetBrightness
+    );
+  }
+
   const sb = serverState.schedule?.solarBrightness;
   if (!sb?.enabled || !serverState.schedule?.location) {
     lastLoggedSolarPhase = null;
+    return strip.masterBrightness;
+  }
+
+  if (!isStripAffectedBySolarBrightness(strip.id, sb)) {
     return strip.masterBrightness;
   }
 
@@ -756,7 +814,7 @@ function attachStripInterval(stripId: string): void {
     const dt = Math.min(0.1, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
 
-    const effectiveBrightness = getEffectiveStripBrightness(currentStrip, now, true);
+    const effectiveBrightness = getEffectiveStripBrightness(currentStrip, rt, now, true);
     const frame = rt.engine.step(
       dt,
       currentDev.ledCount,
@@ -777,10 +835,64 @@ function attachStripInterval(stripId: string): void {
   }, intervalMs);
 }
 
+async function startHardwareBrightnessFadeIn(
+  strip: LightStrip,
+  rt: StripRuntime,
+  startMs: number,
+  endMs: number,
+  ruleName: string
+): Promise<void> {
+  if (!isValidPrivateLanIp(strip.device.ip)) return;
+
+  stopStripStream(strip.id, true, true);
+  await sendUdpPayload(strip.device.ip, buildBrightnessCommand(1)).catch(() => {});
+  await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+
+  let lastSentLevel = 1;
+  rt.hardwareFadeTimer = setInterval(() => {
+    const currentStrip = serverState.strips.find((s) => s.id === strip.id);
+    if (!currentStrip || !isValidPrivateLanIp(currentStrip.device.ip)) {
+      if (rt.hardwareFadeTimer) {
+        clearInterval(rt.hardwareFadeTimer);
+        rt.hardwareFadeTimer = null;
+      }
+      return;
+    }
+
+    const now = Date.now();
+    if (now >= endMs) {
+      if (rt.hardwareFadeTimer) {
+        clearInterval(rt.hardwareFadeTimer);
+        rt.hardwareFadeTimer = null;
+      }
+      if (lastSentLevel !== 100) {
+        sendUdpPayload(currentStrip.device.ip, buildBrightnessCommand(100)).catch(() => {});
+      }
+      recordActivityLog(
+        'schedule',
+        'power',
+        'Fade-In Completed',
+        `[${currentStrip.name}] "${ruleName}" reached 100% hardware brightness`
+      );
+      return;
+    }
+
+    const level = Math.max(
+      1,
+      Math.min(100, Math.round(computeFadeInBrightness(now, startMs, endMs, 100)))
+    );
+    if (level !== lastSentLevel) {
+      lastSentLevel = level;
+      sendUdpPayload(currentStrip.device.ip, buildBrightnessCommand(level)).catch(() => {});
+    }
+  }, 5000);
+}
+
 async function startStripSceneStream(
   stripId: string,
   ruleName: string,
-  resetEngine = true
+  resetEngine = true,
+  fadeIn?: ActiveFadeIn | null
 ): Promise<boolean> {
   const strip = serverState.strips.find((s) => s.id === stripId);
   if (!strip) return false;
@@ -797,6 +909,7 @@ async function startStripSceneStream(
   }
   syncStripComboStep(strip, rt, Date.now(), false);
 
+  rt.fadeIn = fadeIn ?? null;
   rt.activeRuleName = ruleName;
   strip.isStreaming = true;
   serverState.updatedAt = Date.now();
@@ -807,10 +920,23 @@ async function startStripSceneStream(
   const enablePkt = buildRazerEnablePacket(true);
   await sendUdpPayload(strip.device.ip, wrapRazerCommand(enablePkt).json).catch(() => {});
 
+  // Immediately push an initial 0% black frame when fading in so lights don't flash before the first interval tick
+  if (rt.fadeIn) {
+    const initialBrightness = getEffectiveStripBrightness(strip, rt, Date.now(), false);
+    const firstFrame = rt.engine.step(0.016, strip.device.ledCount, strip.layers, initialBrightness);
+    const resampled = resampleLedArray(
+      firstFrame,
+      strip.device.razerOutputCount,
+      strip.device.reverseOrder
+    );
+    const pkt = buildRazerFramePacket(resampled, strip.device.gradientMode);
+    await sendUdpPayload(strip.device.ip, wrapRazerCommand(pkt).json).catch(() => {});
+  }
+
   attachStripInterval(strip.id);
 
   console.log(
-    `[Server Stream][${strip.name}] Streaming "${ruleName}" -> ${strip.device.ip}:4003 (${rt.fps} FPS, ${strip.device.ledCount} LEDs)`
+    `[Server Stream][${strip.name}] Streaming "${ruleName}"${rt.fadeIn ? ' (fade-in active)' : ''} -> ${strip.device.ip}:4003 (${rt.fps} FPS, ${strip.device.ledCount} LEDs)`
   );
   return true;
 }
@@ -859,13 +985,20 @@ function resolveTargetStripsForRule(rule: ScheduleRule): LightStrip[] {
   return matched;
 }
 
-async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
+async function executeScheduledRuleHeadless(
+  rule: ScheduleRule,
+  timing?: { startMs: number; endMs: number }
+): Promise<void> {
   const targetStrips = resolveTargetStripsForRule(rule).filter((s) =>
     isValidPrivateLanIp(s.device.ip)
   );
   if (targetStrips.length === 0) return;
 
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
+  const fadeMins = getRuleFadeInMinutes(rule);
+  const startMs = timing?.startMs ?? Date.now();
+  const endMs = timing?.endMs ?? startMs + fadeMins * 60000;
+
   lastScheduleEvent = {
     ruleName: rule.name,
     action: rule.action,
@@ -890,6 +1023,23 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
   }
 
   if (rule.action === 'turn_on') {
+    if (fadeMins > 0) {
+      for (const strip of targetStrips) {
+        const rt = getOrCreateRuntime(strip.id);
+        await startHardwareBrightnessFadeIn(strip, rt, startMs, endMs, rule.name);
+      }
+      console.log(
+        `[Scheduler] Executed "${rule.name}" -> Starting ${fadeMins}m fade-in (0% -> 100%) on ${targetNames}`
+      );
+      recordActivityLog(
+        'schedule',
+        'power',
+        'Scheduled Fade-In Started',
+        `Rule "${rule.name}" started ${fadeMins}m hardware fade-in (0% → 100%) on ${targetNames} (${tz})`
+      );
+      return;
+    }
+
     for (const strip of targetStrips) {
       stopStripStream(strip.id, true, true);
       await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
@@ -909,6 +1059,16 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
     const preset =
       rule.presetId !== 'current'
         ? allPresets.find((p) => p.id === rule.presetId)
+        : null;
+
+    const fadeConfig: ActiveFadeIn | null =
+      fadeMins > 0
+        ? {
+            startMs,
+            endMs,
+            targetBrightness: 100,
+            ruleName: rule.name,
+          }
         : null;
 
     for (const strip of targetStrips) {
@@ -932,15 +1092,20 @@ async function executeScheduledRuleHeadless(rule: ScheduleRule): Promise<void> {
           strip.masterBrightness = preset.masterBrightness;
         }
       }
-      await startStripSceneStream(strip.id, rule.name, true);
+      if (fadeConfig) {
+        strip.masterBrightness = 100;
+      }
+      await startStripSceneStream(strip.id, rule.name, true, fadeConfig);
     }
 
     const presetName = preset ? preset.name : 'Current Strip Scene';
     recordActivityLog(
       'schedule',
       'schedule',
-      'Scheduled Scene Started',
-      `Rule "${rule.name}" loaded "${presetName}" and started streaming to ${targetNames} (${tz})`
+      fadeConfig ? 'Scheduled Fade-In Started' : 'Scheduled Scene Started',
+      fadeConfig
+        ? `Rule "${rule.name}" loaded "${presetName}" and started ${fadeMins}m fade-in (0% → 100%) to ${targetNames} (${tz})`
+        : `Rule "${rule.name}" loaded "${presetName}" and started streaming to ${targetNames} (${tz})`
     );
   }
 }
@@ -952,7 +1117,6 @@ if (!isCloudHosted) {
     if (!sched || !sched.enabled || !Array.isArray(sched.rules)) return;
 
     const now = new Date();
-    const dow = now.getDay();
     const currentMinuteKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}-${now.getHours()}:${now.getMinutes()}`;
 
     // Keep deduplication set small
@@ -962,21 +1126,43 @@ if (!isCloudHosted) {
 
     for (const rule of sched.rules) {
       if (!rule.enabled) continue;
-      if (!Array.isArray(rule.daysOfWeek) || !rule.daysOfWeek.includes(dow)) continue;
+      if (!Array.isArray(rule.daysOfWeek) || rule.daysOfWeek.length === 0) continue;
 
-      const resolved = resolveRuleTimeForDate(rule, now, sched.location);
-      if (!resolved) continue;
+      // Check both today and tomorrow (in case a fade-in for an early-morning rule starts before midnight)
+      for (let dayOffset = 0; dayOffset <= 1; dayOffset++) {
+        const candidateDate = new Date(
+          now.getFullYear(),
+          now.getMonth(),
+          now.getDate() + dayOffset,
+          12,
+          0,
+          0,
+          0
+        );
+        if (!rule.daysOfWeek.includes(candidateDate.getDay())) continue;
 
-      if (
-        resolved.getHours() === now.getHours() &&
-        resolved.getMinutes() === now.getMinutes()
-      ) {
-        const key = `${rule.id}@${currentMinuteKey}`;
-        if (!triggeredMinuteKeys.has(key)) {
-          triggeredMinuteKeys.add(key);
-          executeScheduledRuleHeadless(rule).catch((err) => {
-            console.error('[Scheduler] Execution error:', err);
-          });
+        const resolved = resolveRuleStartTimeForDate(rule, candidateDate, sched.location);
+        if (!resolved) continue;
+
+        const start = resolved.startAt;
+        if (
+          start.getFullYear() === now.getFullYear() &&
+          start.getMonth() === now.getMonth() &&
+          start.getDate() === now.getDate() &&
+          start.getHours() === now.getHours() &&
+          start.getMinutes() === now.getMinutes()
+        ) {
+          const key = `${rule.id}@${currentMinuteKey}`;
+          if (!triggeredMinuteKeys.has(key)) {
+            triggeredMinuteKeys.add(key);
+            executeScheduledRuleHeadless(rule, {
+              startMs: resolved.startAt.getTime(),
+              endMs: resolved.scheduledAt.getTime(),
+            }).catch((err) => {
+              console.error('[Scheduler] Execution error:', err);
+            });
+          }
+          break;
         }
       }
     }
@@ -1034,6 +1220,11 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
           ).slice(0, MAX_STRIPS)
         : [];
 
+      const fadeInMinutes =
+        action === 'turn_off'
+          ? 0
+          : Math.max(0, Math.min(180, Math.round(Number(r.fadeInMinutes) || 0)));
+
       return {
         id: typeof r.id === 'string' && r.id.trim() ? r.id.slice(0, 64) : `rule-${idx}`,
         name:
@@ -1048,6 +1239,7 @@ function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
         action,
         presetId: typeof r.presetId === 'string' ? r.presetId.slice(0, 64) : 'current',
         targetStripIds,
+        fadeInMinutes,
       };
     });
 
@@ -1314,6 +1506,15 @@ app.post('/api/schedule/sync', (req, res) => {
 
   if (typeof req.body?.masterBrightness === 'number' && Number.isFinite(req.body.masterBrightness)) {
     targetStrip.masterBrightness = Math.max(5, Math.min(100, Math.round(req.body.masterBrightness)));
+  }
+
+  // Cancel any active scheduled fade-in if user manually pushes live scene/brightness edits
+  if (
+    incomingLayersProvided ||
+    typeof req.body?.masterBrightness === 'number' ||
+    targetStrip.activePresetId !== prevActivePresetId
+  ) {
+    targetRt.fadeIn = null;
   }
 
   const nextCustomPresets = Array.isArray(req.body?.customPresets)
@@ -1619,8 +1820,25 @@ app.post('/api/govee/stream/start', async (req, res) => {
       ? req.body.label.trim().slice(0, 60)
       : 'Live Studio Stream';
 
+  const fadeInMinutes = Math.max(
+    0,
+    Math.min(180, Math.round(Number(req.body?.fadeInMinutes) || 0))
+  );
+  const fadeInConfig: ActiveFadeIn | null =
+    fadeInMinutes > 0
+      ? {
+          startMs: Date.now(),
+          endMs: Date.now() + fadeInMinutes * 60000,
+          targetBrightness: 100,
+          ruleName: label,
+        }
+      : null;
+  if (fadeInConfig) {
+    strip.masterBrightness = 100;
+  }
+
   rt.framesSent = 0;
-  const started = await startStripSceneStream(strip.id, label, true);
+  const started = await startStripSceneStream(strip.id, label, true, fadeInConfig);
   if (!started) {
     res.status(400).json({ error: 'Unable to start server stream. Check IP and active layers.' });
     return;
@@ -1629,8 +1847,10 @@ app.post('/api/govee/stream/start', async (req, res) => {
   recordActivityLog(
     'user',
     'stream',
-    'Started LAN Stream',
-    `[${strip.name}] ${label} · Preset: "${resolvePresetName(strip.activePresetId)}" (${strip.masterBrightness}%) -> ${ip}`
+    fadeInConfig ? 'Started Fade-In Stream' : 'Started LAN Stream',
+    fadeInConfig
+      ? `[${strip.name}] ${label} · Preset: "${resolvePresetName(strip.activePresetId)}" (${fadeInMinutes}m fade-in 0% → 100%) -> ${ip}`
+      : `[${strip.name}] ${label} · Preset: "${resolvePresetName(strip.activePresetId)}" (${strip.masterBrightness}%) -> ${ip}`
   );
 
   res.json({
@@ -1886,16 +2106,54 @@ app.post('/api/govee/power', async (req, res) => {
   }
 
   const on = Boolean(req.body?.on);
+  const fadeInMinutes = on
+    ? Math.max(0, Math.min(180, Math.round(Number(req.body?.fadeInMinutes) || 0)))
+    : 0;
   const matchingStrips =
     typeof req.body?.stripId === 'string'
       ? serverState.strips.filter((s) => s.id === req.body.stripId)
       : serverState.strips.filter((s) => s.device.ip === ip);
+
+  if (on && fadeInMinutes > 0 && matchingStrips.length > 0) {
+    const startMs = Date.now();
+    const endMs = startMs + fadeInMinutes * 60000;
+    const label =
+      typeof req.body?.label === 'string' && req.body.label.trim()
+        ? req.body.label.trim().slice(0, 60)
+        : 'Fade-In Turn On';
+    try {
+      for (const s of matchingStrips) {
+        await startHardwareBrightnessFadeIn(s, getOrCreateRuntime(s.id), startMs, endMs, label);
+      }
+      recordActivityLog(
+        'user',
+        'power',
+        'Started Hardware Fade-In',
+        `Started ${fadeInMinutes}m hardware fade-in (0% → 100%) on ${ip}`
+      );
+      res.json({ ok: true, ip, on, fadeInMinutes, stripStatuses: buildStripStatuses() });
+      return;
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'UDP transmission failed';
+      recordActivityLog('system', 'error', 'Power Command Failed', `${ip}: ${message}`);
+      res.status(502).json({ error: message });
+      return;
+    }
+  }
 
   let wasStreaming = false;
   if (!on) {
     for (const s of matchingStrips) {
       if (stripRuntimes.get(s.id)?.timer) wasStreaming = true;
       stopStripStream(s.id, false, true);
+    }
+  } else {
+    for (const s of matchingStrips) {
+      const rt = stripRuntimes.get(s.id);
+      if (rt?.hardwareFadeTimer) {
+        clearInterval(rt.hardwareFadeTimer);
+        rt.hardwareFadeTimer = null;
+      }
     }
   }
   const json = buildPowerCommand(on);

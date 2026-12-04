@@ -213,6 +213,7 @@ export interface ScheduleRule {
   action: ScheduleActionType;
   presetId: string; // 'current' or preset ID
   targetStripIds?: string[]; // empty or undefined = all configured light strips
+  fadeInMinutes?: number; // 0 = instant; 1..180 = start at 0% N min before scheduled time, reaching 100% at scheduled time
 }
 
 export interface SolarBrightnessConfig {
@@ -220,6 +221,7 @@ export interface SolarBrightnessConfig {
   minBrightness: number; // 5..100 (when fully dark)
   maxBrightness: number; // 5..100 (from sunrise to sunset)
   twilightMinutes: number; // 15..180 (gradual transition before sunrise & after sunset)
+  targetStripIds?: string[]; // empty or undefined = all configured light strips
 }
 
 export interface ScheduleConfig {

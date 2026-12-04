@@ -17,9 +17,10 @@ import {
   formatClockTime,
   formatRelativeDuration,
   formatTriggerSummary,
+  getRuleFadeInMinutes,
   normalizeSolarBrightness,
   PRESET_CITIES,
-  resolveRuleTimeForDate,
+  resolveRuleStartTimeForDate,
 } from '../engine/solarCalc';
 import type {
   LightStrip,
@@ -216,6 +217,19 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     });
   };
 
+  const toggleSolarStrip = (stripId: string) => {
+    const validIds = new Set(strips.map((s) => s.id));
+    const current = (solarBrightnessCfg.targetStripIds || []).filter((id) => validIds.has(id));
+    if (current.length === 0) {
+      updateSolarBrightness({ targetStripIds: [stripId] });
+      return;
+    }
+    const exists = current.includes(stripId);
+    const next = exists ? current.filter((id) => id !== stripId) : [...current, stripId];
+    const normalized = next.length === 0 || next.length >= strips.length ? [] : next;
+    updateSolarBrightness({ targetStripIds: normalized });
+  };
+
   const updateLocation = (patch: Partial<SolarLocation>) => {
     onUpdateSchedule({
       ...schedule,
@@ -254,58 +268,21 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
     );
   };
 
-  const addRule = (template: 'before_sunset' | 'before_sunrise' | 'fixed_off' | 'custom') => {
+  const addRule = () => {
     const id = `rule-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-    let nextRule: ScheduleRule;
-    if (template === 'before_sunset') {
-      nextRule = {
-        id,
-        name: 'Pre-Sunset Twinkle',
-        enabled: true,
-        daysOfWeek: [...ALL_DAYS],
-        triggerType: 'before_sunset',
-        offsetMinutes: 30,
-        fixedTime: '18:00',
-        action: 'start_scene',
-        presetId: presets[0]?.id || 'current',
-      };
-    } else if (template === 'before_sunrise') {
-      nextRule = {
-        id,
-        name: 'Pre-Sunrise Glow',
-        enabled: true,
-        daysOfWeek: [...ALL_DAYS],
-        triggerType: 'before_sunrise',
-        offsetMinutes: 45,
-        fixedTime: '06:00',
-        action: 'start_scene',
-        presetId: presets[0]?.id || 'current',
-      };
-    } else if (template === 'fixed_off') {
-      nextRule = {
-        id,
-        name: 'Nighttime Shutoff',
-        enabled: true,
-        daysOfWeek: [...ALL_DAYS],
-        triggerType: 'fixed_time',
-        offsetMinutes: 0,
-        fixedTime: '23:00',
-        action: 'turn_off',
-        presetId: 'current',
-      };
-    } else {
-      nextRule = {
-        id,
-        name: 'Custom Timer',
-        enabled: true,
-        daysOfWeek: [...ALL_DAYS],
-        triggerType: 'fixed_time',
-        offsetMinutes: 15,
-        fixedTime: '20:00',
-        action: 'turn_on',
-        presetId: 'current',
-      };
-    }
+    const nextRule: ScheduleRule = {
+      id,
+      name: `Event ${schedule.rules.length + 1}`,
+      enabled: true,
+      daysOfWeek: [...ALL_DAYS],
+      triggerType: 'before_sunset',
+      offsetMinutes: 15,
+      fixedTime: '18:00',
+      action: 'start_scene',
+      presetId: presets[0]?.id || 'current',
+      targetStripIds: [],
+      fadeInMinutes: 0,
+    };
 
     onUpdateSchedule({
       ...schedule,
@@ -444,7 +421,9 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                   {nextEvent.rule.name}
                 </div>
                 <div className="font-mono tabular-nums text-xs text-[#94A3B8]">
-                  {formatClockTime(nextEvent.triggerAt)} · {formatRelativeDuration(nextEvent.triggerAt, now)}
+                  {nextEvent.fadeInMinutes > 0
+                    ? `Fade ${nextEvent.fadeInMinutes}m · ${formatClockTime(nextEvent.triggerAt)} → ${formatClockTime(nextEvent.scheduledAt)} · ${formatRelativeDuration(nextEvent.triggerAt, now)}`
+                    : `${formatClockTime(nextEvent.triggerAt)} · ${formatRelativeDuration(nextEvent.triggerAt, now)}`}
                 </div>
               </div>
             ) : (
@@ -913,6 +892,58 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
             </div>
           </div>
         </div>
+
+        {/* Solar Brightness Affected Light Strips Selector */}
+        {(() => {
+          const validStripIds = new Set(strips.map((s) => s.id));
+          const activeSolarTargets = (solarBrightnessCfg.targetStripIds || []).filter((id) =>
+            validStripIds.has(id)
+          );
+          const isAllSolarStrips = activeSolarTargets.length === 0;
+          return (
+            <div className="px-5 py-3 border-t border-[#1D222E] bg-[#11151E] flex flex-wrap items-center justify-between gap-3">
+              <div className="flex flex-wrap items-center gap-2">
+                <span className="text-[11px] font-medium text-[#64748B] mr-0.5">
+                  Affected Strips:
+                </span>
+                <button
+                  type="button"
+                  onClick={() => updateSolarBrightness({ targetStripIds: [] })}
+                  className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                    isAllSolarStrips
+                      ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                      : 'bg-[#0A0C10] text-[#94A3B8] border-[#1E2430] hover:text-[#E2E8F0]'
+                  }`}
+                >
+                  All Strips ({strips.length})
+                </button>
+                {strips.map((strip) => {
+                  const selected = !isAllSolarStrips && activeSolarTargets.includes(strip.id);
+                  return (
+                    <button
+                      key={strip.id}
+                      type="button"
+                      onClick={() => toggleSolarStrip(strip.id)}
+                      className={`px-2.5 py-1 text-xs font-medium rounded border transition-colors cursor-pointer whitespace-nowrap ${
+                        selected
+                          ? 'bg-amber-500/20 text-amber-300 border-amber-500/50'
+                          : 'bg-[#0A0C10] text-[#94A3B8] border-[#1E2430] hover:text-[#E2E8F0]'
+                      }`}
+                      title={`${strip.name} (${strip.device.ip || 'No IP'})`}
+                    >
+                      {strip.name}
+                    </button>
+                  );
+                })}
+              </div>
+              <span className="text-[11px] text-[#64748B] font-mono tabular-nums">
+                {isAllSolarStrips
+                  ? `Applies to all ${strips.length} ${strips.length === 1 ? 'strip' : 'strips'}`
+                  : `Applies to ${activeSolarTargets.length} of ${strips.length} strips`}
+              </span>
+            </div>
+          );
+        })()}
       </section>
 
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
@@ -926,32 +957,14 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
               </span>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => addRule('before_sunset')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Before Sunset</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => addRule('before_sunrise')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#E2E8F0] border border-[#2B3447] transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Before Sunrise</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => addRule('fixed_off')}
-                className="inline-flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232B3E] text-[#E2E8F0] border border-[#2B3447] transition-colors whitespace-nowrap cursor-pointer"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>Fixed Time Off</span>
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={addRule}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors whitespace-nowrap cursor-pointer"
+            >
+              <Plus className="w-3.5 h-3.5" />
+              <span>Add Event</span>
+            </button>
           </div>
 
           {lastExecutedNote && (
@@ -962,19 +975,21 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
 
           {schedule.rules.length === 0 ? (
             <div className="p-10 text-center space-y-3">
-              <p className="text-sm text-[#94A3B8]">No timer rules configured yet.</p>
+              <p className="text-sm text-[#94A3B8]">No timer events configured yet.</p>
               <button
                 type="button"
-                onClick={() => addRule('before_sunset')}
-                className="px-4 py-2 text-xs font-semibold rounded-md bg-amber-500 text-[#0A0C10] hover:bg-amber-400 cursor-pointer"
+                onClick={addRule}
+                className="inline-flex items-center gap-1.5 px-4 py-2 text-xs font-semibold rounded-md bg-amber-500 text-[#0A0C10] hover:bg-amber-400 cursor-pointer"
               >
-                Create Sunset Rule
+                <Plus className="w-3.5 h-3.5" />
+                <span>Add Event</span>
               </button>
             </div>
           ) : (
             <div className="divide-y divide-[#1D222E]">
               {schedule.rules.map((rule) => {
-                const resolvedToday = resolveRuleTimeForDate(rule, now, schedule.location);
+                const resolvedWindow = resolveRuleStartTimeForDate(rule, now, schedule.location);
+                const fadeMins = getRuleFadeInMinutes(rule);
                 const isSolar = rule.triggerType !== 'fixed_time';
 
                 return (
@@ -1003,7 +1018,11 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                         />
                         <span className="hidden sm:inline text-xs text-[#64748B] whitespace-nowrap">
                           {formatTriggerSummary(rule)}
-                          {resolvedToday ? ` · Today ${formatClockTime(resolvedToday)}` : ''}
+                          {resolvedWindow
+                            ? fadeMins > 0
+                              ? ` · Fade ${fadeMins}m (${formatClockTime(resolvedWindow.startAt)} → ${formatClockTime(resolvedWindow.scheduledAt)})`
+                              : ` · Today ${formatClockTime(resolvedWindow.scheduledAt)}`
+                            : ''}
                         </span>
                       </div>
 
@@ -1118,11 +1137,13 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                         </label>
                         <select
                           value={rule.action}
-                          onChange={(e) =>
+                          onChange={(e) => {
+                            const nextAction = e.target.value as ScheduleActionType;
                             updateRule(rule.id, {
-                              action: e.target.value as ScheduleActionType,
-                            })
-                          }
+                              action: nextAction,
+                              ...(nextAction === 'turn_off' ? { fadeInMinutes: 0 } : {}),
+                            });
+                          }}
                           className="w-full bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-2.5 py-2 text-xs text-[#E2E8F0] focus:outline-none cursor-pointer"
                         >
                           {ACTION_OPTIONS.map((opt) => (
@@ -1201,6 +1222,73 @@ export const SchedulePanel: React.FC<SchedulePanelProps> = ({
                         </div>
                       )}
                     </div>
+
+                    {/* Fade-In Wakeup Ramp (for start_scene & turn_on) */}
+                    {rule.action !== 'turn_off' && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 pt-3 border-t border-[#1A1F2B]">
+                        <div className="flex flex-wrap items-center gap-3">
+                          <label className="inline-flex items-center gap-2 cursor-pointer select-none">
+                            <input
+                              type="checkbox"
+                              checked={fadeMins > 0}
+                              onChange={(e) =>
+                                updateRule(rule.id, {
+                                  fadeInMinutes: e.target.checked ? 30 : 0,
+                                })
+                              }
+                              className="accent-amber-500 w-3.5 h-3.5 rounded cursor-pointer"
+                            />
+                            <span className="text-xs font-medium text-[#CBD5E1]">
+                              Fade in (0% → 100%)
+                            </span>
+                          </label>
+
+                          {fadeMins > 0 && (
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <input
+                                type="number"
+                                min={1}
+                                max={180}
+                                value={fadeMins}
+                                onChange={(e) =>
+                                  updateRule(rule.id, {
+                                    fadeInMinutes: Math.max(
+                                      1,
+                                      Math.min(180, Math.round(Number(e.target.value) || 1))
+                                    ),
+                                  })
+                                }
+                                aria-label="Fade-in duration in minutes"
+                                className="w-16 bg-[#0A0C10] border border-[#232936] focus:border-amber-500 rounded-md px-2 py-1 font-mono tabular-nums text-xs text-[#F8FAFC] focus:outline-none"
+                              />
+                              <span className="text-[11px] text-[#64748B] mr-1">min</span>
+                              {[15, 30, 45, 60].map((mins) => (
+                                <button
+                                  key={mins}
+                                  type="button"
+                                  onClick={() => updateRule(rule.id, { fadeInMinutes: mins })}
+                                  className={`px-2 py-0.5 text-[11px] font-mono tabular-nums rounded border transition-colors cursor-pointer ${
+                                    fadeMins === mins
+                                      ? 'bg-amber-500/20 border-amber-500/50 text-amber-300'
+                                      : 'bg-[#0A0C10] border-[#1E2430] text-[#94A3B8] hover:text-[#E2E8F0]'
+                                  }`}
+                                >
+                                  {mins}m
+                                </button>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+
+                        <span className="text-[11px] font-mono tabular-nums text-[#94A3B8]">
+                          {fadeMins > 0
+                            ? resolvedWindow
+                              ? `Starts ${formatClockTime(resolvedWindow.startAt)} (0%) → 100% at ${formatClockTime(resolvedWindow.scheduledAt)}`
+                              : `Starts ${fadeMins}m early at 0% → 100% at scheduled time`
+                            : 'Instant start at scheduled time'}
+                        </span>
+                      </div>
+                    )}
 
                     {/* Target Light Strips Selector */}
                     {(() => {

@@ -168,13 +168,64 @@ export function resolveRuleTimeForDate(
   return null;
 }
 
+export function getRuleFadeInMinutes(rule: ScheduleRule): number {
+  if (rule.action === 'turn_off') return 0;
+  return Math.max(0, Math.min(180, Math.round(Number(rule.fadeInMinutes) || 0)));
+}
+
+export interface ResolvedRuleWindow {
+  scheduledAt: Date;
+  startAt: Date;
+  fadeInMinutes: number;
+}
+
+/**
+ * Resolves a rule's scheduled target time and its fade-in start time (which occurs
+ * `fadeInMinutes` before `scheduledAt` when fade-in is enabled).
+ */
+export function resolveRuleStartTimeForDate(
+  rule: ScheduleRule,
+  date: Date,
+  location: SolarLocation
+): ResolvedRuleWindow | null {
+  const scheduledAt = resolveRuleTimeForDate(rule, date, location);
+  if (!scheduledAt) return null;
+  const fadeInMinutes = getRuleFadeInMinutes(rule);
+  const startAt =
+    fadeInMinutes > 0
+      ? new Date(scheduledAt.getTime() - fadeInMinutes * 60000)
+      : scheduledAt;
+  return { scheduledAt, startAt, fadeInMinutes };
+}
+
+/**
+ * Computes gradual perceptual brightness (0 -> targetBrightness) during a scheduled fade-in.
+ * Uses a gentle power curve (t^1.6) so LEDs awaken smoothly from dark without jumping bright
+ * immediately, reaching full targetBrightness (100%) right at endMs.
+ */
+export function computeFadeInBrightness(
+  nowMs: number,
+  startMs: number,
+  endMs: number,
+  targetBrightness = 100
+): number {
+  const clampedTarget = Math.max(1, Math.min(100, targetBrightness));
+  if (endMs <= startMs || nowMs >= endMs) return clampedTarget;
+  if (nowMs <= startMs) return 0;
+  const t = Math.max(0, Math.min(1, (nowMs - startMs) / (endMs - startMs)));
+  return clampedTarget * Math.pow(t, 1.6);
+}
+
 export interface NextOccurrence {
   rule: ScheduleRule;
   triggerAt: Date;
+  scheduledAt: Date;
+  fadeInMinutes: number;
 }
 
 /**
  * Finds the next upcoming enabled rule occurrence over the next 8 days.
+ * Accounts for fade-in lead times (including cross-midnight fade-in starts).
  */
 export function findNextScheduledEvent(
   rules: ScheduleRule[],
@@ -199,16 +250,21 @@ export function findNextScheduledEvent(
       if (!rule.enabled) continue;
       if (!Array.isArray(rule.daysOfWeek) || !rule.daysOfWeek.includes(dow)) continue;
 
-      const resolved = resolveRuleTimeForDate(rule, candidateDay, location);
+      const resolved = resolveRuleStartTimeForDate(rule, candidateDay, location);
       if (!resolved) continue;
-      if (resolved.getTime() <= now.getTime()) continue;
+      if (resolved.startAt.getTime() <= now.getTime()) continue;
 
-      if (!earliest || resolved.getTime() < earliest.triggerAt.getTime()) {
-        earliest = { rule, triggerAt: resolved };
+      if (!earliest || resolved.startAt.getTime() < earliest.triggerAt.getTime()) {
+        earliest = {
+          rule,
+          triggerAt: resolved.startAt,
+          scheduledAt: resolved.scheduledAt,
+          fadeInMinutes: resolved.fadeInMinutes,
+        };
       }
     }
 
-    if (earliest && dayOffset >= 1) {
+    if (earliest && dayOffset >= 2) {
       break;
     }
   }
@@ -260,6 +316,7 @@ export const DEFAULT_SOLAR_BRIGHTNESS: SolarBrightnessConfig = {
   minBrightness: 30,
   maxBrightness: 100,
   twilightMinutes: 60,
+  targetStripIds: [],
 };
 
 export function normalizeSolarBrightness(
@@ -280,12 +337,34 @@ export function normalizeSolarBrightness(
     15,
     Math.min(180, Math.round(Number(raw?.twilightMinutes ?? DEFAULT_SOLAR_BRIGHTNESS.twilightMinutes)))
   );
+  const targetStripIds = Array.isArray(raw?.targetStripIds)
+    ? Array.from(
+        new Set(
+          raw.targetStripIds
+            .filter((id): id is string => typeof id === 'string' && id.trim().length > 0)
+            .map((id) => id.trim().slice(0, 64))
+        )
+      ).slice(0, 16)
+    : [];
   return {
     enabled: Boolean(raw?.enabled),
     minBrightness,
     maxBrightness,
     twilightMinutes,
+    targetStripIds,
   };
+}
+
+export function isStripAffectedBySolarBrightness(
+  stripId: string,
+  rawConfig?: Partial<SolarBrightnessConfig> | null
+): boolean {
+  if (!rawConfig?.enabled) return false;
+  const targets = Array.isArray(rawConfig.targetStripIds)
+    ? rawConfig.targetStripIds.filter((id) => typeof id === 'string' && id.trim().length > 0)
+    : [];
+  if (targets.length === 0) return true;
+  return targets.includes(stripId);
 }
 
 export type SolarBrightnessPhase = 'day' | 'dusk' | 'night' | 'dawn';
