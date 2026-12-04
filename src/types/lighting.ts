@@ -104,6 +104,16 @@ export interface DeviceConfig {
   reverseOrder: boolean;
 }
 
+export type PreviewMode = 'house' | 'strip' | 'ledstrip' | 'grid';
+
+export interface StripPreviewSettings {
+  mode: PreviewMode;
+  beamThrow: number; // 60..220
+  ambient: 'night' | 'dusk';
+  isCompact: boolean;
+  isPinned: boolean;
+}
+
 export interface LightStrip {
   id: string;
   name: string;
@@ -113,6 +123,7 @@ export interface LightStrip {
   activePresetId: string | null;
   comboStepIndex?: number;
   isStreaming?: boolean;
+  previewSettings?: StripPreviewSettings;
 }
 
 export interface StripRuntimeStatus {
@@ -134,8 +145,6 @@ export interface DiscoveredDevice {
   bleVersionHard?: string;
   wifiVersionSoft?: string;
 }
-
-export type PreviewMode = 'house' | 'strip' | 'ledstrip' | 'grid';
 
 export interface PacketSnapshot {
   timestamp: number;

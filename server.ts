@@ -44,11 +44,13 @@ import type {
   DiscoveredDevice,
   EffectLayer,
   LightStrip,
+  PreviewMode,
   RGB,
   ScheduleConfig,
   ScheduleRule,
   ScenePreset,
   SolarBrightnessConfig,
+  StripPreviewSettings,
   StripRuntimeStatus,
 } from './src/types/lighting.ts';
 
@@ -172,6 +174,37 @@ const DEFAULT_DEVICE_CONFIG: DeviceConfig = {
   reverseOrder: false,
 };
 
+const DEFAULT_PREVIEW_SETTINGS: StripPreviewSettings = {
+  mode: 'house',
+  beamThrow: 125,
+  ambient: 'night',
+  isCompact: false,
+  isPinned: true,
+};
+
+const VALID_PREVIEW_MODES = new Set<PreviewMode>(['house', 'strip', 'ledstrip', 'grid']);
+
+function sanitizePreviewSettings(
+  raw: unknown,
+  fallback: StripPreviewSettings = DEFAULT_PREVIEW_SETTINGS
+): StripPreviewSettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Record<string, unknown>;
+  const mode =
+    typeof obj.mode === 'string' && VALID_PREVIEW_MODES.has(obj.mode as PreviewMode)
+      ? (obj.mode as PreviewMode)
+      : fallback.mode;
+  const beamThrow =
+    typeof obj.beamThrow === 'number' && Number.isFinite(obj.beamThrow)
+      ? Math.max(60, Math.min(220, Math.round(obj.beamThrow)))
+      : fallback.beamThrow;
+  const ambient: 'night' | 'dusk' =
+    obj.ambient === 'dusk' ? 'dusk' : obj.ambient === 'night' ? 'night' : fallback.ambient;
+  const isCompact = typeof obj.isCompact === 'boolean' ? obj.isCompact : fallback.isCompact;
+  const isPinned = typeof obj.isPinned === 'boolean' ? obj.isPinned : fallback.isPinned;
+  return { mode, beamThrow, ambient, isCompact, isPinned };
+}
+
 function createDefaultStrip(overrides?: Partial<LightStrip>): LightStrip {
   return {
     id: overrides?.id || DEFAULT_STRIP_ID,
@@ -194,6 +227,7 @@ function createDefaultStrip(overrides?: Partial<LightStrip>): LightStrip {
         ? Math.max(0, Math.floor(overrides.comboStepIndex))
         : 0,
     isStreaming: Boolean(overrides?.isStreaming),
+    previewSettings: sanitizePreviewSettings(overrides?.previewSettings),
   };
 }
 
@@ -258,6 +292,7 @@ function sanitizeLightStrip(raw: unknown, fallbackIndex: number): LightStrip | n
     activePresetId,
     comboStepIndex,
     isStreaming: Boolean(obj.isStreaming),
+    previewSettings: sanitizePreviewSettings(obj.previewSettings),
   };
 }
 
@@ -1439,6 +1474,12 @@ app.post('/api/schedule/sync', (req, res) => {
         const fpsChanged = nextDevice.fps !== existing.device.fps;
         existing.name = nextName;
         existing.device = nextDevice;
+        if (obj.previewSettings) {
+          existing.previewSettings = sanitizePreviewSettings(
+            obj.previewSettings,
+            existing.previewSettings || DEFAULT_PREVIEW_SETTINGS
+          );
+        }
         nextStrips.push(existing);
 
         const rt = stripRuntimes.get(existing.id);

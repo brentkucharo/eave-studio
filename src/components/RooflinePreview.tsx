@@ -1,12 +1,12 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { Maximize2, Minimize2, Moon, Pin, PinOff, Sun } from 'lucide-react';
-import type { PreviewMode, RGB } from '../types/lighting';
+import type { RGB, StripPreviewSettings } from '../types/lighting';
 
 interface RooflinePreviewProps {
   colorsRef: React.MutableRefObject<RGB[]>;
   ledCount: number;
-  previewMode: PreviewMode;
-  onPreviewModeChange: (mode: PreviewMode) => void;
+  previewSettings: StripPreviewSettings;
+  onUpdatePreviewSettings: (patch: Partial<StripPreviewSettings>) => void;
   kitLabel: string;
   activeLayerCount: number;
   isStreaming: boolean;
@@ -156,22 +156,6 @@ function traceHouseWallPath(ctx: CanvasRenderingContext2D, w: number, h: number)
   ctx.lineTo(padX + usableW * 1.0, groundY);
   ctx.lineTo(padX, groundY);
   ctx.closePath();
-}
-
-const STORAGE_THROW_KEY = 'eave-studio:preview-throw:v1';
-
-function loadSavedThrow(): number {
-  try {
-    const raw = localStorage.getItem(STORAGE_THROW_KEY);
-    if (!raw) return 125;
-    const parsed = Number(raw);
-    if (Number.isFinite(parsed)) {
-      return Math.max(60, Math.min(220, Math.round(parsed)));
-    }
-    return 125;
-  } catch {
-    return 125;
-  }
 }
 
 function drawHouseBackdrop(
@@ -351,33 +335,22 @@ function drawHouseBackdrop(
 export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   colorsRef,
   ledCount,
-  previewMode,
-  onPreviewModeChange,
+  previewSettings,
+  onUpdatePreviewSettings,
   kitLabel,
   activeLayerCount,
   isStreaming,
 }) => {
+  const { mode: previewMode, beamThrow, ambient, isCompact, isPinned } = previewSettings;
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ledPointsRef = useRef<LedPoint[]>([]);
-  const [ambient, setAmbient] = useState<'night' | 'dusk'>('night');
-  const [beamThrow, setBeamThrow] = useState<number>(loadSavedThrow);
-  const [isPinned, setIsPinned] = useState(true);
-  const [isCompact, setIsCompact] = useState(false);
   const [hoveredLed, setHoveredLed] = useState<{
     index: number;
     rgb: RGB;
     hex: string;
   } | null>(null);
   const hoverIndexRef = useRef<number | null>(null);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem(STORAGE_THROW_KEY, String(beamThrow));
-    } catch {
-      // ignore storage quota errors
-    }
-  }, [beamThrow]);
 
   useEffect(() => {
     let rafId = 0;
@@ -940,7 +913,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
               max={220}
               step={5}
               value={beamThrow}
-              onChange={(e) => setBeamThrow(Number(e.target.value))}
+              onChange={(e) => onUpdatePreviewSettings({ beamThrow: Number(e.target.value) })}
               className="studio-slider w-16 lg:w-20"
             />
             <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-9 text-right">
@@ -951,7 +924,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           {/* Ambient backdrop toggle */}
           <button
             type="button"
-            onClick={() => setAmbient((a) => (a === 'night' ? 'dusk' : 'night'))}
+            onClick={() =>
+              onUpdatePreviewSettings({ ambient: ambient === 'night' ? 'dusk' : 'night' })
+            }
             className="inline-flex items-center gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md hover:bg-[#1B2130] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title="Toggle night or dusk architectural backdrop"
           >
@@ -972,7 +947,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
               <button
                 key={item.id}
                 type="button"
-                onClick={() => onPreviewModeChange(item.id)}
+                onClick={() => onUpdatePreviewSettings({ mode: item.id })}
                 className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                   previewMode === item.id
                     ? 'bg-[#1D2434] text-[#F8FAFC]'
@@ -987,7 +962,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           {/* Compact / Tall Preview Size Toggle */}
           <button
             type="button"
-            onClick={() => setIsCompact((c) => !c)}
+            onClick={() => onUpdatePreviewSettings({ isCompact: !isCompact })}
             className="inline-flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md hover:bg-[#1B2130] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
             title={isCompact ? 'Expand preview height' : 'Compact preview height'}
             aria-label={isCompact ? 'Expand preview height' : 'Compact preview height'}
@@ -999,7 +974,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           {/* Pin / Unpin Preview Toggle */}
           <button
             type="button"
-            onClick={() => setIsPinned((p) => !p)}
+            onClick={() => onUpdatePreviewSettings({ isPinned: !isPinned })}
             className={`inline-flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
               isPinned
                 ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'

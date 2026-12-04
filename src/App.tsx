@@ -67,6 +67,7 @@ import type {
   ScenePreset,
   ScheduleConfig,
   ScheduleRule,
+  StripPreviewSettings,
   StripRuntimeStatus,
 } from './types/lighting';
 
@@ -191,8 +192,57 @@ function loadLegacyDevice(): DeviceConfig {
   }
 }
 
+const DEFAULT_PREVIEW_SETTINGS: StripPreviewSettings = {
+  mode: 'house',
+  beamThrow: 125,
+  ambient: 'night',
+  isCompact: false,
+  isPinned: true,
+};
+
+const VALID_PREVIEW_MODES = new Set<PreviewMode>(['house', 'strip', 'ledstrip', 'grid']);
+
+function loadLegacyPreviewThrow(): number {
+  try {
+    const raw = localStorage.getItem('eave-studio:preview-throw:v1');
+    if (!raw) return DEFAULT_PREVIEW_SETTINGS.beamThrow;
+    const parsed = Number(raw);
+    if (Number.isFinite(parsed)) {
+      return Math.max(60, Math.min(220, Math.round(parsed)));
+    }
+  } catch {
+    // ignore
+  }
+  return DEFAULT_PREVIEW_SETTINGS.beamThrow;
+}
+
+function sanitizeClientPreviewSettings(
+  raw: unknown,
+  fallback: StripPreviewSettings = DEFAULT_PREVIEW_SETTINGS
+): StripPreviewSettings {
+  if (!raw || typeof raw !== 'object') return { ...fallback };
+  const obj = raw as Partial<StripPreviewSettings>;
+  const mode =
+    typeof obj.mode === 'string' && VALID_PREVIEW_MODES.has(obj.mode as PreviewMode)
+      ? (obj.mode as PreviewMode)
+      : fallback.mode;
+  const beamThrow =
+    typeof obj.beamThrow === 'number' && Number.isFinite(obj.beamThrow)
+      ? Math.max(60, Math.min(220, Math.round(obj.beamThrow)))
+      : fallback.beamThrow;
+  const ambient: 'night' | 'dusk' =
+    obj.ambient === 'dusk' ? 'dusk' : obj.ambient === 'night' ? 'night' : fallback.ambient;
+  const isCompact = typeof obj.isCompact === 'boolean' ? obj.isCompact : fallback.isCompact;
+  const isPinned = typeof obj.isPinned === 'boolean' ? obj.isPinned : fallback.isPinned;
+  return { mode, beamThrow, ambient, isCompact, isPinned };
+}
+
 function createInitialStrip(overrides?: Partial<LightStrip>): LightStrip {
   const defaultPreset = BUILTIN_PRESETS[0];
+  const fallbackPreview: StripPreviewSettings = {
+    ...DEFAULT_PREVIEW_SETTINGS,
+    beamThrow: loadLegacyPreviewThrow(),
+  };
   return {
     id: overrides?.id || DEFAULT_STRIP_ID,
     name: overrides?.name || 'Main Roofline',
@@ -214,6 +264,7 @@ function createInitialStrip(overrides?: Partial<LightStrip>): LightStrip {
         ? Math.max(0, Math.floor(overrides.comboStepIndex))
         : 0,
     isStreaming: Boolean(overrides?.isStreaming),
+    previewSettings: sanitizeClientPreviewSettings(overrides?.previewSettings, fallbackPreview),
   };
 }
 
@@ -377,7 +428,6 @@ export default function App() {
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
   const [lastLightSubTab, setLastLightSubTab] = useState<LightSubTab>('studio');
-  const [previewMode, setPreviewMode] = useState<PreviewMode>('house');
   const [isPlaying, setIsPlaying] = useState(true);
 
   const [selectedLayerByStrip, setSelectedLayerByStrip] = useState<Record<string, string>>(() => {
@@ -458,6 +508,10 @@ export default function App() {
   const masterBrightness = selectedStrip.masterBrightness;
   const activePresetId = selectedStrip.activePresetId;
   const comboStepIndex = selectedStrip.comboStepIndex ?? 0;
+  const previewSettings = useMemo(
+    () => sanitizeClientPreviewSettings(selectedStrip.previewSettings),
+    [selectedStrip.previewSettings]
+  );
   const comboLastSwitchAt = comboLastSwitchAtByStrip[selectedStrip.id] ?? Date.now();
   const isDraftMode = stripDraftModes[selectedStrip.id] ?? true;
   const selectedStripStatus = stripStatuses[selectedStrip.id];
@@ -668,6 +722,19 @@ export default function App() {
       updateSelectedStrip((s) => ({
         ...s,
         device: { ...s.device, ...patch },
+      }));
+    },
+    [updateSelectedStrip]
+  );
+
+  const handleUpdatePreviewSettings = useCallback(
+    (patch: Partial<StripPreviewSettings>) => {
+      updateSelectedStrip((s) => ({
+        ...s,
+        previewSettings: sanitizeClientPreviewSettings({
+          ...sanitizeClientPreviewSettings(s.previewSettings),
+          ...patch,
+        }),
       }));
     },
     [updateSelectedStrip]
@@ -1039,13 +1106,14 @@ export default function App() {
     }
   }, [colorPalette]);
 
-  // Stable serialized signature for non-live strip metadata (id, name, device) so live layer edits don't trigger metadata sync
+  // Stable serialized signature for non-live strip metadata (id, name, device, previewSettings) so live layer edits don't trigger metadata sync
   const stripsMetaPayload = useMemo(
     () =>
       strips.map((s) => ({
         id: s.id,
         name: s.name,
         device: s.device,
+        previewSettings: sanitizeClientPreviewSettings(s.previewSettings),
       })),
     [strips]
   );
@@ -1942,6 +2010,9 @@ export default function App() {
             ...prev,
             name: matched.name || prev.name,
             device: sanitizeClientDevice(matched.device),
+            previewSettings: matched.previewSettings
+              ? sanitizeClientPreviewSettings(matched.previewSettings)
+              : prev.previewSettings,
             layers: hydratedLayers.length > 0 ? hydratedLayers : prev.layers,
             masterBrightness:
               typeof matched.masterBrightness === 'number'
@@ -3146,8 +3217,8 @@ export default function App() {
           <RooflinePreview
             colorsRef={colorsRef}
             ledCount={device.ledCount}
-            previewMode={previewMode}
-            onPreviewModeChange={setPreviewMode}
+            previewSettings={previewSettings}
+            onUpdatePreviewSettings={handleUpdatePreviewSettings}
             kitLabel={kitLabel}
             activeLayerCount={layers.filter((l) => l.enabled).length}
             isStreaming={isStreaming}
