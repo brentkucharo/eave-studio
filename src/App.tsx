@@ -1,5 +1,18 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, Radio, Repeat, SkipForward } from 'lucide-react';
+import {
+  Check,
+  ChevronDown,
+  LayoutGrid,
+  Pause,
+  Play,
+  Radio,
+  RefreshCw,
+  Repeat,
+  SkipForward,
+  SlidersHorizontal,
+  Sun,
+  Zap,
+} from 'lucide-react';
 import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
@@ -2905,61 +2918,168 @@ export default function App() {
           </div>
         </div>
 
-        {/* Dedicated Strip-Scoped Sub-Header (Studio & Presets for the selected light strip) */}
+        {/* Dedicated Strip-Scoped Sub-Header (Page-Connected Tabs & Live Strip Controls) */}
         {isLightWorkspace && (
           <div className="bg-[#0D1017] border-t border-[#1A1F2B]">
-            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-11 py-1.5 flex flex-wrap items-center justify-between gap-3">
-              {/* Selected Strip Context & Sub-Navigation */}
-              <div className="flex items-center gap-4 min-w-0">
-                <div className="flex items-center gap-2 min-w-0">
-                  <span className="text-xs font-semibold text-[#F8FAFC] truncate max-w-[180px]">
-                    {selectedStrip.name}
-                  </span>
-                  <span className="hidden md:inline text-[11px] font-mono tabular-nums text-[#64748B] whitespace-nowrap">
-                    {device.ip || 'No IP'} · {device.ledCount} LEDs
-                  </span>
-                  {isStreaming && (
-                    <span className="hidden sm:inline text-[11px] font-mono text-emerald-400 whitespace-nowrap">
-                      · Live
-                    </span>
-                  )}
-                </div>
-
-                <span className="h-4 w-px bg-[#202634] shrink-0" aria-hidden="true" />
-
-                <nav aria-label="Selected light strip views" className="flex items-center gap-1">
+            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-11 pt-1.5 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
+              {/* Left: Page-Switching Tabs (physically attached to the #0A0C10 page canvas below) */}
+              <div className="flex flex-wrap items-end gap-3 min-w-0">
+                <nav
+                  aria-label="Selected light strip views"
+                  role="tablist"
+                  className="flex items-end gap-1"
+                >
                   {(
                     [
-                      { id: 'studio', label: 'Studio' },
-                      { id: 'presets', label: 'Presets' },
+                      { id: 'studio', label: 'Live Edit', Icon: SlidersHorizontal },
+                      { id: 'presets', label: 'Presets', Icon: LayoutGrid },
                     ] as const
-                  ).map((sub) => {
-                    const active = activeTab === sub.id;
+                  ).map(({ id, label, Icon }) => {
+                    const active = activeTab === id;
                     return (
                       <button
-                        key={sub.id}
+                        key={id}
                         type="button"
-                        onClick={() => openLightSubTab(sub.id)}
-                        className={`px-3 py-1 text-xs font-medium rounded-md transition-colors whitespace-nowrap cursor-pointer ${
+                        role="tab"
+                        aria-selected={active}
+                        onClick={() => openLightSubTab(id)}
+                        className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs rounded-t-md border-t-2 border-x transition-colors whitespace-nowrap cursor-pointer ${
                           active
-                            ? 'bg-[#1A2130] text-amber-300 border border-amber-500/40'
-                            : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#141923] border border-transparent'
+                            ? 'relative z-10 -mb-px bg-[#0A0C10] text-[#F8FAFC] font-semibold border-t-amber-500 border-x-[#242B3A]'
+                            : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#131823]/80 font-medium border-t-transparent border-x-transparent'
                         }`}
                       >
-                        {sub.label}
+                        <Icon
+                          className={`w-3.5 h-3.5 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
+                        />
+                        <span>{label}</span>
                       </button>
                     );
                   })}
                 </nav>
+
+                {/* Playback & Draft / Live Sync Action Controls */}
+                <div className="flex flex-wrap items-center gap-2 pb-1.5">
+                  <span className="h-4 w-px bg-[#202634] mr-0.5 shrink-0" aria-hidden="true" />
+
+                  <button
+                    type="button"
+                    onClick={() => setIsPlaying((p) => !p)}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#F1F5F9] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
+                  >
+                    {isPlaying ? (
+                      <Pause className="w-3.5 h-3.5 text-amber-400" />
+                    ) : (
+                      <Play className="w-3.5 h-3.5 text-amber-400" />
+                    )}
+                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
+                  </button>
+
+                  <div className="flex items-center gap-1 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => handleToggleDraftMode(true)}
+                      className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                        isDraftMode
+                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                          : 'text-[#64748B] hover:text-[#CBD5E1]'
+                      }`}
+                      title="Draft mode: edits update web preview only without changing physical lights"
+                    >
+                      Draft
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleToggleDraftMode(false)}
+                      className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                        !isDraftMode
+                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                          : 'text-[#64748B] hover:text-[#CBD5E1]'
+                      }`}
+                      title="Live sync mode: recalls what is currently active on the backend without pushing your draft, then syncs subsequent edits live"
+                    >
+                      Live Sync
+                    </button>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      void handleRecallLive(true);
+                    }}
+                    disabled={isRecallingLive}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#CBD5E1] hover:text-[#F8FAFC] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                    title="Recall what is currently active on the lighting backend and enter Live Sync without pushing your draft"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-emerald-400 ${isRecallingLive ? 'animate-spin' : ''}`}
+                    />
+                    <span>Recall Live</span>
+                  </button>
+
+                  {isDraftMode && (
+                    <button
+                      type="button"
+                      onClick={handleGoLive}
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                      title="Push your current draft preview to the physical lights"
+                    >
+                      <Zap className="w-3.5 h-3.5 fill-current" />
+                      <span>Push Live</span>
+                    </button>
+                  )}
+                </div>
               </div>
 
-              {/* Active Preset Save / Combo Next Control for Selected Strip */}
-              <div className="flex items-center gap-3 shrink-0">
-                {activeStreamingCount > 0 && (
-                  <span className="hidden lg:inline text-[11px] font-mono tabular-nums text-[#64748B]">
-                    {activeStreamingCount}/{strips.length} strips streaming
+              {/* Right: Master / Solar Brightness + Active Preset Save / Combo Next Control */}
+              <div className="flex flex-wrap items-center gap-3 pb-1.5 shrink-0">
+                <div
+                  className="flex items-center gap-2"
+                  title={
+                    isSolarBrightnessActive
+                      ? `Solar Adaptive Brightness active (${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}). Click Solar to adjust on the Schedule tab.`
+                      : 'Master brightness scale for all layers on this strip'
+                  }
+                >
+                  {isSolarBrightnessActive ? (
+                    <button
+                      type="button"
+                      onClick={() => setActiveTab('schedule')}
+                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
+                    >
+                      <Sun className="w-3.5 h-3.5" />
+                      <span>Solar</span>
+                    </button>
+                  ) : (
+                    <label
+                      htmlFor="master-brightness"
+                      className="text-xs text-[#94A3B8] whitespace-nowrap"
+                    >
+                      Master
+                    </label>
+                  )}
+                  <input
+                    id="master-brightness"
+                    type="range"
+                    min={5}
+                    max={100}
+                    step={1}
+                    value={effectiveBrightness}
+                    disabled={isSolarBrightnessActive}
+                    onChange={(e) => setMasterBrightness(Number(e.target.value))}
+                    className={`studio-slider w-16 sm:w-22 ${
+                      isSolarBrightnessActive ? 'opacity-60 cursor-not-allowed' : ''
+                    }`}
+                  />
+                  <span
+                    className={`font-mono tabular-nums text-xs w-8 sm:w-9 text-right ${
+                      isSolarBrightnessActive ? 'text-amber-300 font-semibold' : 'text-[#CBD5E1]'
+                    }`}
+                  >
+                    {effectiveBrightness}%
                   </span>
-                )}
+                </div>
 
                 {activePresetName && (
                   <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#131823] border border-[#232936] text-xs">
@@ -3026,26 +3146,11 @@ export default function App() {
           <RooflinePreview
             colorsRef={colorsRef}
             ledCount={device.ledCount}
-            isPlaying={isPlaying}
-            onTogglePlay={() => setIsPlaying((p) => !p)}
-            onResetEngine={() => getEngineForStrip(selectedStrip.id).reset()}
-            masterBrightness={effectiveBrightness}
-            onMasterBrightnessChange={setMasterBrightness}
-            solarBrightnessActive={isSolarBrightnessActive}
-            solarBrightnessLabel={`${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}`}
-            onClickSolarBadge={() => setActiveTab('schedule')}
             previewMode={previewMode}
             onPreviewModeChange={setPreviewMode}
             kitLabel={kitLabel}
             activeLayerCount={layers.filter((l) => l.enabled).length}
             isStreaming={isStreaming}
-            isDraftMode={isDraftMode}
-            onToggleDraftMode={handleToggleDraftMode}
-            onGoLive={handleGoLive}
-            onRecallLive={() => {
-              void handleRecallLive(true);
-            }}
-            isRecallingLive={isRecallingLive}
           />
         )}
 

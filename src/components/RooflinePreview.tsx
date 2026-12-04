@@ -1,28 +1,15 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Moon, Pause, Pin, PinOff, Play, RefreshCw, RotateCcw, Sun, Zap } from 'lucide-react';
+import { Maximize2, Minimize2, Moon, Pin, PinOff, Sun } from 'lucide-react';
 import type { PreviewMode, RGB } from '../types/lighting';
 
 interface RooflinePreviewProps {
   colorsRef: React.MutableRefObject<RGB[]>;
   ledCount: number;
-  isPlaying: boolean;
-  onTogglePlay: () => void;
-  onResetEngine: () => void;
-  masterBrightness: number;
-  onMasterBrightnessChange: (value: number) => void;
   previewMode: PreviewMode;
   onPreviewModeChange: (mode: PreviewMode) => void;
   kitLabel: string;
   activeLayerCount: number;
   isStreaming: boolean;
-  isDraftMode: boolean;
-  onToggleDraftMode: (draft: boolean) => void;
-  onGoLive: () => void;
-  onRecallLive: () => void;
-  isRecallingLive?: boolean;
-  solarBrightnessActive?: boolean;
-  solarBrightnessLabel?: string;
-  onClickSolarBadge?: () => void;
 }
 
 interface LedPoint {
@@ -364,24 +351,11 @@ function drawHouseBackdrop(
 export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   colorsRef,
   ledCount,
-  isPlaying,
-  onTogglePlay,
-  onResetEngine,
-  masterBrightness,
-  onMasterBrightnessChange,
   previewMode,
   onPreviewModeChange,
   kitLabel,
   activeLayerCount,
   isStreaming,
-  isDraftMode,
-  onToggleDraftMode,
-  onGoLive,
-  onRecallLive,
-  isRecallingLive = false,
-  solarBrightnessActive = false,
-  solarBrightnessLabel,
-  onClickSolarBadge,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -937,131 +911,19 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
     <section
       className={`flex flex-col border border-[#202634] bg-[#0D1017] rounded-lg overflow-hidden transition-shadow ${
         isPinned
-          ? 'sticky top-14 z-20 shadow-[0_14px_32px_rgba(0,0,0,0.85)]'
+          ? 'sticky top-[100px] z-20 shadow-[0_14px_32px_rgba(0,0,0,0.85)]'
           : ''
       }`}
     >
-      {/* Stage Control Bar (single-row scrollable on narrow mobile screens to preserve vertical space) */}
+      {/* Preview-Only Control Bar */}
       <div className="flex items-center justify-between gap-2.5 px-3 py-2 sm:px-4 sm:py-2.5 border-b border-[#1D222E] bg-[#11151E] overflow-x-auto">
-        <div className="flex items-center gap-2 sm:gap-3 min-w-0 shrink-0">
-          <button
-            type="button"
-            onClick={onTogglePlay}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 sm:px-3 sm:py-1.5 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#F1F5F9] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
-          >
-            {isPlaying ? <Pause className="w-3.5 h-3.5 text-amber-400" /> : <Play className="w-3.5 h-3.5 text-amber-400" />}
-            <span>{isPlaying ? 'Pause' : 'Play'}</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={onResetEngine}
-            className="inline-flex items-center gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs font-medium rounded-md text-[#94A3B8] hover:text-[#F1F5F9] hover:bg-[#1B2130] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Reseed random twinkle & reset animation time"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">Reseed</span>
-          </button>
-
-          <span className="hidden md:inline text-xs text-[#64748B] truncate">
+        <div className="flex items-center gap-2 min-w-0 shrink-0">
+          <span className="text-xs text-[#94A3B8] truncate">
             {kitLabel} · {activeLayerCount} {activeLayerCount === 1 ? 'layer' : 'layers'}
           </span>
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
-          {/* Draft Mode vs Live Sync Toggle, Recall Live & Push Live */}
-          <div className="flex items-center gap-1 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
-            <button
-              type="button"
-              onClick={() => onToggleDraftMode(true)}
-              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                isDraftMode
-                  ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                  : 'text-[#64748B] hover:text-[#CBD5E1]'
-              }`}
-              title="Draft mode: edits update web preview only without changing physical lights"
-            >
-              Draft
-            </button>
-            <button
-              type="button"
-              onClick={() => onToggleDraftMode(false)}
-              className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                !isDraftMode
-                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                  : 'text-[#64748B] hover:text-[#CBD5E1]'
-              }`}
-              title="Live sync mode: recalls what is currently active on the backend without pushing your draft, then syncs subsequent edits live"
-            >
-              Live Sync
-            </button>
-          </div>
-
-          <button
-            type="button"
-            onClick={onRecallLive}
-            disabled={isRecallingLive}
-            className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#CBD5E1] hover:text-[#F8FAFC] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-            title="Recall what is currently active on the lighting backend and enter Live Sync without pushing your draft"
-          >
-            <RefreshCw className={`w-3.5 h-3.5 text-emerald-400 ${isRecallingLive ? 'animate-spin' : ''}`} />
-            <span>Recall Live</span>
-          </button>
-
-          {isDraftMode && (
-            <button
-              type="button"
-              onClick={onGoLive}
-              className="inline-flex items-center gap-1.5 px-3 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Push your current draft preview to the physical lights"
-            >
-              <Zap className="w-3.5 h-3.5 fill-current" />
-              <span>Push Live</span>
-            </button>
-          )}
-          {/* Master Brightness */}
-          <div
-            className="flex items-center gap-2"
-            title={
-              solarBrightnessActive
-                ? `Solar Adaptive Brightness active (${solarBrightnessLabel || `${masterBrightness}%`}). Click Solar to adjust on the Schedule tab.`
-                : 'Master brightness scale for all layers'
-            }
-          >
-            {solarBrightnessActive ? (
-              <button
-                type="button"
-                onClick={onClickSolarBadge}
-                className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
-              >
-                <Sun className="w-3.5 h-3.5" />
-                <span>Solar</span>
-              </button>
-            ) : (
-              <label htmlFor="master-brightness" className="text-xs text-[#94A3B8] whitespace-nowrap">
-                Master
-              </label>
-            )}
-            <input
-              id="master-brightness"
-              type="range"
-              min={5}
-              max={100}
-              step={1}
-              value={masterBrightness}
-              disabled={solarBrightnessActive}
-              onChange={(e) => onMasterBrightnessChange(Number(e.target.value))}
-              className={`studio-slider w-16 sm:w-24 ${solarBrightnessActive ? 'opacity-60 cursor-not-allowed' : ''}`}
-            />
-            <span
-              className={`font-mono tabular-nums text-xs w-8 sm:w-9 text-right ${
-                solarBrightnessActive ? 'text-amber-300 font-semibold' : 'text-[#CBD5E1]'
-              }`}
-            >
-              {masterBrightness}%
-            </span>
-          </div>
 
           {/* Preview Beam Throw / Color Mixing Spread */}
           <div
