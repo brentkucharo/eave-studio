@@ -1,0 +1,131 @@
+name: Auto Release on Master Push
+
+on:
+  push:
+    branches:
+      - master
+  workflow_dispatch:
+    inputs:
+      bump:
+        description: 'Version increment type'
+        required: false
+        default: 'patch'
+        type: choice
+        options:
+          - patch
+          - minor
+          - major
+
+concurrency:
+  group: auto-release-master
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  create-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.version.outputs.tag }}
+      version: ${{ steps.version.outputs.version }}
+
+    steps:
+      - name: Checkout repository with full tag history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Calculate next incremented version
+        id: version
+        env:
+          INPUT_BUMP: ${{ inputs.bump }}
+        run: |
+          node --input-type=commonjs <<'EOF'
+          const { execSync } = require('node:child_process');
+          const fs = require('node:fs');
+
+          const rawTags = execSync("git tag --list 'v*'", { encoding: 'utf8' })
+            .split(/\r?\n/)
+            .map((t) => t.trim())
+            .filter(Boolean);
+
+          const semverTags = [];
+          for (const tag of rawTags) {
+            const match = /^v(\d+)\.(\d+)\.(\d+)$/.exec(tag);
+            if (match) {
+              semverTags.push({
+                tag,
+                major: Number(match[1]),
+                minor: Number(match[2]),
+                patch: Number(match[3]),
+              });
+            }
+          }
+
+          semverTags.sort((a, b) =>
+            a.major !== b.major
+              ? b.major - a.major
+              : a.minor !== b.minor
+                ? b.minor - a.minor
+                : b.patch - a.patch
+          );
+
+          let nextVersion;
+          if (semverTags.length === 0) {
+            // Start from src-tauri/tauri.conf.json version (default 1.0.0) if no v* tags exist yet
+            let base = '1.0.0';
+            try {
+              const tauriConf = JSON.parse(fs.readFileSync('src-tauri/tauri.conf.json', 'utf8'));
+              if (typeof tauriConf.version === 'string' && /^\d+\.\d+\.\d+$/.test(tauriConf.version)) {
+                base = tauriConf.version;
+              }
+            } catch {
+              // fallback to 1.0.0
+            }
+            nextVersion = base;
+          } else {
+            const latest = semverTags[0];
+            const commitMsg = execSync('git log -1 --pretty=%B', { encoding: 'utf8' });
+            const explicitBump = (process.env.INPUT_BUMP || '').trim().toLowerCase();
+
+            let bump = explicitBump || 'patch';
+            if (!explicitBump) {
+              if (/\[major\]/i.test(commitMsg)) {
+                bump = 'major';
+              } else if (/\[minor\]/i.test(commitMsg)) {
+                bump = 'minor';
+              }
+            }
+
+            if (bump === 'major') {
+              nextVersion = `${latest.major + 1}.0.0`;
+            } else if (bump === 'minor') {
+              nextVersion = `${latest.major}.${latest.minor + 1}.0`;
+            } else {
+              nextVersion = `${latest.major}.${latest.minor}.${latest.patch + 1}`;
+            }
+          }
+
+          const nextTag = `v${nextVersion}`;
+          console.log(`Latest tag: ${semverTags[0]?.tag || '(none)'} -> Next release: ${nextTag}`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `version=${nextVersion}\n`);
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `tag=${nextTag}\n`);
+          EOF
+
+      - name: Create GitHub Release and Git Tag
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Eave Studio ${{ steps.version.outputs.tag }}
+          generate_release_notes: true
+          make_latest: 'true'
+
+  build-desktop-assets:
+    needs: create-release
+    uses: ./.github/workflows/desktop-release.yml
+    with:
+      tag_name: ${{ needs.create-release.outputs.tag }}
+    permissions:
+      contents: write
