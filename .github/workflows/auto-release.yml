@@ -1,9 +1,9 @@
-name: Auto Release on Master Push
+name: Auto Release on Main Push
 
 on:
   push:
     branches:
-      - master
+      - main
   workflow_dispatch:
     inputs:
       bump:
@@ -17,7 +17,7 @@ on:
           - major
 
 concurrency:
-  group: auto-release-master
+  group: auto-release-main
   cancel-in-progress: false
 
 permissions:
