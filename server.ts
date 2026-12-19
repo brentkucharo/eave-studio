@@ -1079,35 +1079,48 @@ async function executeScheduledRuleHeadless(
 
   if (rule.action === 'turn_on') {
     if (fadeMins > 0) {
+      const fadeConfig: ActiveFadeIn = {
+        startMs,
+        endMs,
+        targetBrightness: 100,
+        ruleName: rule.name,
+      };
       for (const strip of targetStrips) {
         const rt = getOrCreateRuntime(strip.id);
-        await startHardwareBrightnessFadeIn(strip, rt, startMs, endMs, rule.name);
+        if (strip.layers.length > 0) {
+          await startStripSceneStream(strip.id, rule.name, false, fadeConfig);
+        } else {
+          await startHardwareBrightnessFadeIn(strip, rt, startMs, endMs, rule.name);
+        }
       }
       console.log(
-        `[Scheduler] Executed "${rule.name}" -> Starting ${fadeMins}m fade-in (0% -> 100%) on ${targetNames}`
+        `[Scheduler] Executed "${rule.name}" -> Starting ${fadeMins}m fade-in stream (0% -> 100%) on ${targetNames}`
       );
       recordActivityLog(
         'schedule',
         'power',
         'Scheduled Fade-In Started',
-        `Rule "${rule.name}" started ${fadeMins}m hardware fade-in (0% → 100%) on ${targetNames} (${tz})`
+        `Rule "${rule.name}" started ${fadeMins}m fade-in stream (0% → 100%) on ${targetNames} (${tz})`
       );
       return;
     }
 
     for (const strip of targetStrips) {
-      stopStripStream(strip.id, true, true);
       const rt = getOrCreateRuntime(strip.id);
-      rt.isPoweredOn = true;
-      rt.lastPowerCommandAt = Date.now();
-      await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+      if (strip.layers.length > 0) {
+        await startStripSceneStream(strip.id, rule.name, false);
+      } else {
+        rt.isPoweredOn = true;
+        rt.lastPowerCommandAt = Date.now();
+        await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+      }
     }
-    console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON ${targetNames}`);
+    console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON & started stream on ${targetNames}`);
     recordActivityLog(
       'schedule',
       'power',
       'Scheduled Turn On',
-      `Rule "${rule.name}" turned ON ${targetNames} (${tz})`
+      `Rule "${rule.name}" turned ON and started stream on ${targetNames} (${tz})`
     );
     return;
   }
@@ -2278,14 +2291,24 @@ app.post('/api/govee/power', async (req, res) => {
         ? req.body.label.trim().slice(0, 60)
         : 'Fade-In Turn On';
     try {
+      const fadeConfig: ActiveFadeIn = {
+        startMs,
+        endMs,
+        targetBrightness: 100,
+        ruleName: label,
+      };
       for (const s of matchingStrips) {
-        await startHardwareBrightnessFadeIn(s, getOrCreateRuntime(s.id), startMs, endMs, label);
+        if (!isCloudHosted && s.layers.length > 0) {
+          await startStripSceneStream(s.id, label, false, fadeConfig);
+        } else {
+          await startHardwareBrightnessFadeIn(s, getOrCreateRuntime(s.id), startMs, endMs, label);
+        }
       }
       recordActivityLog(
         'user',
         'power',
-        'Started Hardware Fade-In',
-        `Started ${fadeInMinutes}m hardware fade-in (0% → 100%) on ${ip}`
+        'Started Fade-In Stream',
+        `Started ${fadeInMinutes}m fade-in (0% → 100%) on ${ip}`
       );
       res.json({ ok: true, ip, on, fadeInMinutes, stripStatuses: buildStripStatuses() });
       return;
@@ -2303,6 +2326,10 @@ app.post('/api/govee/power', async (req, res) => {
       if (stripRuntimes.get(s.id)?.timer) wasStreaming = true;
       stopStripStream(s.id, false, true);
     }
+    if (wasStreaming) {
+      // Exit Razer mode before power off so the strip stays off cleanly
+      await sendUdpPayload(ip, wrapRazerCommand(buildRazerEnablePacket(false)).json).catch(() => {});
+    }
   } else {
     for (const s of matchingStrips) {
       const rt = stripRuntimes.get(s.id);
@@ -2317,16 +2344,27 @@ app.post('/api/govee/power', async (req, res) => {
   try {
     const bytesSent = await sendUdpPayload(ip, json);
     const now = Date.now();
+    let startedStream = false;
     for (const s of matchingStrips) {
       const rt = getOrCreateRuntime(s.id);
       rt.isPoweredOn = on;
       rt.lastPowerCommandAt = now;
+      if (on && !isCloudHosted && s.layers.length > 0 && !rt.timer) {
+        const started = await startStripSceneStream(s.id, resolvePresetName(s.activePresetId), false);
+        if (started) startedStream = true;
+      }
     }
     recordActivityLog(
       'user',
       'power',
       on ? 'Turned Lights On' : 'Turned Lights Off',
-      `Sent Power ${on ? 'ON' : 'OFF'} to ${ip}${!on && wasStreaming ? ' (stopped active stream)' : ''}`
+      `Sent Power ${on ? 'ON' : 'OFF'} to ${ip}${
+        on && startedStream
+          ? ' (started stream)'
+          : !on && wasStreaming
+            ? ' (stopped active stream)'
+            : ''
+      }`
     );
     res.json({ ok: true, ip, on, bytesSent, stripStatuses: buildStripStatuses() });
   } catch (err) {

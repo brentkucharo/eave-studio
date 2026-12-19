@@ -1421,11 +1421,11 @@ export default function App() {
       strip: LightStrip,
       on: boolean,
       options?: { fadeInMinutes?: number; label?: string }
-    ) => {
+    ): Promise<boolean> => {
       const dev = strip.device;
       if (!isValidPrivateLanIp(dev.ip)) {
         setLastError('Enter a valid private LAN IP address first.');
-        return;
+        return false;
       }
       setLastError(null);
       try {
@@ -1446,6 +1446,13 @@ export default function App() {
         }
         if (data.stripStatuses && !bridgeConnectedRef.current) {
           applyServerStripStatuses(data.stripStatuses);
+          if (
+            on &&
+            Array.isArray(data.stripStatuses) &&
+            data.stripStatuses.some((s: StripRuntimeStatus) => s.isStreaming)
+          ) {
+            setHeadlessStreaming(true);
+          }
         } else {
           setStripStatuses((prev) => ({
             ...prev,
@@ -1466,9 +1473,11 @@ export default function App() {
           ledCount: 0,
           checksumHex: '--',
         });
+        return true;
       } catch (err) {
         if (bridgeConnectedRef.current) setBridgeConnected(false);
         setLastError(err instanceof Error ? err.message : 'Power command failed');
+        return false;
       }
     },
     [appendLog, getApiEndpoint, applyServerStripStatuses]
@@ -1482,7 +1491,8 @@ export default function App() {
       if (!current) return;
       setPowerBusy(on ? 'on' : 'off');
       try {
-        if (!on && (isCloudHostedRef.current || bridgeConnectedRef.current)) {
+        const isClientBridgeMode = isCloudHostedRef.current || bridgeConnectedRef.current;
+        if (!on && isClientBridgeMode) {
           setStripStatuses((prev) => ({
             ...prev,
             [current.id]: {
@@ -1493,7 +1503,19 @@ export default function App() {
           }));
           await sendRazerModeForStrip(current, false);
         }
-        await sendPowerForStrip(current, on);
+        const ok = await sendPowerForStrip(current, on);
+        if (ok && on && isClientBridgeMode) {
+          await sendRazerModeForStrip(current, true);
+          setStripDraftModes((prev) => ({ ...prev, [current.id]: false }));
+          setStripStatuses((prev) => ({
+            ...prev,
+            [current.id]: {
+              isStreaming: true,
+              framesSent: prev[current.id]?.framesSent ?? 0,
+              isPoweredOn: true,
+            },
+          }));
+        }
       } finally {
         setPowerBusy(null);
       }
