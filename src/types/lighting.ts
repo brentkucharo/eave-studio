@@ -131,6 +131,7 @@ export interface StripRuntimeStatus {
   name: string;
   ip: string;
   isStreaming: boolean;
+  isPoweredOn?: boolean | null;
   framesSent: number;
   comboStepIndex: number;
   activePresetId: string | null;

@@ -1,24 +1,34 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  CalendarClock,
   Check,
   ChevronDown,
   LayoutGrid,
+  Lock,
   Pause,
+  Pencil,
   Play,
+  Power,
   Radio,
   RefreshCw,
   Repeat,
+  ScrollText,
+  Settings,
   SkipForward,
   SlidersHorizontal,
   Sun,
+  Terminal,
+  Wifi,
   Zap,
 } from 'lucide-react';
 import { ActivityLogPanel } from './components/ActivityLogPanel';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
 import { LayerStackPanel } from './components/LayerStackPanel';
+import { OfflineIndicator } from './components/OfflineIndicator';
 import { PresetsPanel } from './components/PresetsPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
+import { PWAInstallButton } from './components/PWAInstallButton';
 import { RooflinePreview } from './components/RooflinePreview';
 import { SchedulePanel } from './components/SchedulePanel';
 import { normalizeLayerColors, sanitizeHexColor } from './engine/colorHsv';
@@ -72,7 +82,7 @@ import type {
 } from './types/lighting';
 
 type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
-type LightSubTab = 'studio' | 'presets';
+type SettingsSubTab = 'lan' | 'logs' | 'protocol';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
 const STORAGE_STRIPS_KEY = 'eave-studio:light-strips:v2';
@@ -427,7 +437,7 @@ export default function App() {
   );
 
   const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
-  const [lastLightSubTab, setLastLightSubTab] = useState<LightSubTab>('studio');
+  const [lastSettingsSubTab, setLastSettingsSubTab] = useState<SettingsSubTab>('lan');
   const [isPlaying, setIsPlaying] = useState(true);
 
   const [selectedLayerByStrip, setSelectedLayerByStrip] = useState<Record<string, string>>(() => {
@@ -439,8 +449,9 @@ export default function App() {
   });
   const [stripDraftModes, setStripDraftModes] = useState<Record<string, boolean>>({});
   const [stripStatuses, setStripStatuses] = useState<
-    Record<string, { isStreaming: boolean; framesSent: number }>
+    Record<string, { isStreaming: boolean; framesSent: number; isPoweredOn?: boolean | null }>
   >({});
+  const [powerBusy, setPowerBusy] = useState<'on' | 'off' | null>(null);
   const [comboLastSwitchAtByStrip, setComboLastSwitchAtByStrip] = useState<Record<string, number>>(
     () => {
       const now = Date.now();
@@ -513,9 +524,12 @@ export default function App() {
     [selectedStrip.previewSettings]
   );
   const comboLastSwitchAt = comboLastSwitchAtByStrip[selectedStrip.id] ?? Date.now();
-  const isDraftMode = stripDraftModes[selectedStrip.id] ?? true;
+  const isDraftMode = stripDraftModes[selectedStrip.id] ?? false;
   const selectedStripStatus = stripStatuses[selectedStrip.id];
   const isStreaming = Boolean(selectedStripStatus?.isStreaming);
+  const isPoweredOn: boolean | null = isStreaming
+    ? true
+    : (selectedStripStatus?.isPoweredOn ?? null);
   const framesSent = selectedStripStatus?.framesSent ?? 0;
   const selectedLayerId =
     selectedLayerByStrip[selectedStrip.id] || layers[layers.length - 1]?.id || '';
@@ -539,6 +553,8 @@ export default function App() {
     () => (activePresetId ? allPresets.find((p) => p.id === activePresetId) || null : null),
     [activePresetId, allPresets]
   );
+
+  const isActiveCombo = Boolean(activePreset && isComboPreset(activePreset));
 
   const activeComboSteps = useMemo(
     () =>
@@ -786,6 +802,12 @@ export default function App() {
           next[id] = {
             isStreaming: Boolean(st.isStreaming),
             framesSent: typeof st.framesSent === 'number' ? st.framesSent : 0,
+            isPoweredOn:
+              typeof st.isPoweredOn === 'boolean'
+                ? st.isPoweredOn
+                : st.isStreaming
+                  ? true
+                  : (prev[id]?.isPoweredOn ?? null),
           };
         }
         return next;
@@ -837,10 +859,10 @@ export default function App() {
         ...prev,
         [newStrip.id]: newStrip.layers[newStrip.layers.length - 1]?.id || '',
       }));
-      setStripDraftModes((prev) => ({ ...prev, [newStrip.id]: true }));
+      setStripDraftModes((prev) => ({ ...prev, [newStrip.id]: false }));
       setStripStatuses((prev) => ({
         ...prev,
-        [newStrip.id]: { isStreaming: false, framesSent: 0 },
+        [newStrip.id]: { isStreaming: false, framesSent: 0, isPoweredOn: null },
       }));
       setComboLastSwitchAtByStrip((prev) => ({ ...prev, [newStrip.id]: Date.now() }));
       setIpStatusResult(null);
@@ -1048,7 +1070,7 @@ export default function App() {
     checkLocalBridge(true);
   }, [checkLocalBridge, applyServerStripStatuses]);
 
-  // In Docker / Local server mode, poll server health every 1.5s to keep ALL strips' live streaming status & frame counts synced
+  // In Docker / Local server mode, poll server health every 1.5s to keep ALL strips' live streaming & power status synced
   useEffect(() => {
     if (isCloudHosted || bridgeConnected) return;
     const timer = window.setInterval(() => {
@@ -1066,6 +1088,47 @@ export default function App() {
     }, 1500);
     return () => window.clearInterval(timer);
   }, [isCloudHosted, bridgeConnected, applyServerStripStatuses]);
+
+  // Immediately refresh real hardware power state via devStatus when switching to a strip
+  useEffect(() => {
+    if (!serverHydrated) return;
+    if (isCloudHosted && !bridgeConnected) return;
+    const ip = selectedStrip.device.ip;
+    if (!isValidPrivateLanIp(ip)) return;
+
+    let cancelled = false;
+    const endpoint = bridgeConnectedRef.current
+      ? `${bridgeUrlRef.current}/dev-status`
+      : '/api/govee/dev-status';
+
+    fetch(endpoint, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ip, stripId: selectedStrip.id }),
+    })
+      .then((r) => r.json())
+      .then((data) => {
+        if (cancelled) return;
+        if (data?.stripStatuses && !bridgeConnectedRef.current) {
+          applyServerStripStatuses(data.stripStatuses);
+        } else if (data?.reachable && typeof data?.status?.onOff === 'number') {
+          const onVal = data.status.onOff === 1;
+          setStripStatuses((prev) => ({
+            ...prev,
+            [selectedStrip.id]: {
+              isStreaming: Boolean(prev[selectedStrip.id]?.isStreaming),
+              framesSent: prev[selectedStrip.id]?.framesSent ?? 0,
+              isPoweredOn: onVal,
+            },
+          }));
+        }
+      })
+      .catch(() => {});
+
+    return () => {
+      cancelled = true;
+    };
+  }, [serverHydrated, selectedStrip.id, selectedStrip.device.ip, isCloudHosted, bridgeConnected, applyServerStripStatuses]);
 
   // While on LAN Output tab and bridge not yet connected in cloud mode, poll softly so it auto-connects when started
   useEffect(() => {
@@ -1376,6 +1439,15 @@ export default function App() {
         }
         if (data.stripStatuses && !bridgeConnectedRef.current) {
           applyServerStripStatuses(data.stripStatuses);
+        } else {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [strip.id]: {
+              isStreaming: on ? Boolean(prev[strip.id]?.isStreaming) : false,
+              framesSent: prev[strip.id]?.framesSent ?? 0,
+              isPoweredOn: on,
+            },
+          }));
         }
         appendLog({
           timestamp: Date.now(),
@@ -1401,9 +1473,25 @@ export default function App() {
         stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
         stripsRef.current[0];
       if (!current) return;
-      await sendPowerForStrip(current, on);
+      setPowerBusy(on ? 'on' : 'off');
+      try {
+        if (!on && (isCloudHostedRef.current || bridgeConnectedRef.current)) {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [current.id]: {
+              isStreaming: false,
+              framesSent: prev[current.id]?.framesSent ?? 0,
+              isPoweredOn: false,
+            },
+          }));
+          await sendRazerModeForStrip(current, false);
+        }
+        await sendPowerForStrip(current, on);
+      } finally {
+        setPowerBusy(null);
+      }
     },
-    [sendPowerForStrip]
+    [sendPowerForStrip, sendRazerModeForStrip]
   );
 
   const testDeviceStatus = useCallback(async () => {
@@ -1475,7 +1563,7 @@ export default function App() {
         if (!live) return false;
         // Selected strip respects its draft mode toggle; background strips always continue streaming
         const isSelected = s.id === selectedStrip.id;
-        const draft = stripDraftModes[s.id] ?? true;
+        const draft = stripDraftModes[s.id] ?? false;
         return !isSelected || !draft;
       })
       .map((s) => `${s.id}:${s.device.fps}`)
@@ -1766,14 +1854,16 @@ export default function App() {
     }
   }, [getApiEndpoint, isCloudHosted, checkLocalBridge]);
 
-  // Layer mutation handlers (scoped to currently selected light strip)
+  // Layer mutation handlers (scoped to currently selected light strip; disabled while a rotation preset is active)
   const handleAddLayer = (type: EffectType) => {
+    if (isActiveCombo) return;
     const newLayer = createLayer(type);
     setLayers((prev) => [...prev, newLayer]);
     setSelectedLayerId(newLayer.id);
   };
 
   const handleUpdateLayer = (id: string, patch: Partial<EffectLayer>) => {
+    if (isActiveCombo) return;
     setLayers((prev) => prev.map((l) => (l.id === id ? { ...l, ...patch } : l)));
   };
 
@@ -1782,6 +1872,7 @@ export default function App() {
     key: K,
     value: EffectParams[K]
   ) => {
+    if (isActiveCombo) return;
     setLayers((prev) =>
       prev.map((l) =>
         l.id === id ? { ...l, params: { ...l.params, [key]: value } } : l
@@ -1790,6 +1881,7 @@ export default function App() {
   };
 
   const handleChangeEffectType = (id: string, nextType: EffectType) => {
+    if (isActiveCombo) return;
     const def = EFFECT_DEFINITIONS[nextType];
     setLayers((prev) =>
       prev.map((l) =>
@@ -1809,6 +1901,7 @@ export default function App() {
   };
 
   const handleResetLayerParams = (id: string) => {
+    if (isActiveCombo) return;
     setLayers((prev) =>
       prev.map((l) => {
         if (l.id !== id) return l;
@@ -1825,18 +1918,21 @@ export default function App() {
   };
 
   const handleToggleEnabled = (id: string) => {
+    if (isActiveCombo) return;
     setLayers((prev) =>
       prev.map((l) => (l.id === id ? { ...l, enabled: !l.enabled } : l))
     );
   };
 
   const handleToggleSolo = (id: string) => {
+    if (isActiveCombo) return;
     setLayers((prev) =>
       prev.map((l) => (l.id === id ? { ...l, solo: !l.solo } : { ...l, solo: false }))
     );
   };
 
   const handleMoveLayer = (id: string, direction: 'up' | 'down') => {
+    if (isActiveCombo) return;
     setLayers((prev) => {
       const idx = prev.findIndex((l) => l.id === id);
       if (idx === -1) return prev;
@@ -1850,6 +1946,7 @@ export default function App() {
   };
 
   const handleDuplicateLayer = (id: string) => {
+    if (isActiveCombo) return;
     setLayers((prev) => {
       const idx = prev.findIndex((l) => l.id === id);
       if (idx === -1) return prev;
@@ -1872,6 +1969,7 @@ export default function App() {
   };
 
   const handleDeleteLayer = (id: string) => {
+    if (isActiveCombo) return;
     setLayers((prev) => {
       if (prev.length <= 1) return prev;
       const next = prev.filter((l) => l.id !== id);
@@ -1881,6 +1979,18 @@ export default function App() {
       return next;
     });
   };
+
+  // Switch out of an active rotation preset and make the currently playing preset the active editable preset
+  const handleEditCurrentComboPreset = useCallback(() => {
+    const sid = selectedStripIdRef.current;
+    const target = activeComboSubPreset;
+    updateStripById(sid, (s) => ({
+      ...s,
+      activePresetId: target ? target.id : null,
+      comboStepIndex: 0,
+    }));
+    setActiveTab('studio');
+  }, [activeComboSubPreset, updateStripById]);
 
   const handleSaveActivePresetChanges = useCallback(() => {
     if (!activePresetId) return;
@@ -2880,58 +2990,60 @@ export default function App() {
     allPresets.find((p) => p.id === activePresetId)?.name || 'Custom Layered Scene';
 
   const isLightWorkspace = activeTab === 'studio' || activeTab === 'presets';
+  const isSettingsWorkspace =
+    activeTab === 'lan' || activeTab === 'logs' || activeTab === 'protocol';
 
-  const openLightSubTab = (sub: LightSubTab) => {
-    setLastLightSubTab(sub);
+  const openSettingsSubTab = (sub: SettingsSubTab) => {
+    setLastSettingsSubTab(sub);
     setActiveTab(sub);
   };
 
+  const primaryTabs = [
+    { id: 'studio', label: 'Live Edit', Icon: SlidersHorizontal },
+    { id: 'presets', label: 'Presets', Icon: LayoutGrid },
+    { id: 'schedule', label: 'Schedule', Icon: CalendarClock },
+  ] as const;
+
+  const settingsTabs = [
+    { id: 'lan', label: 'Manage Light Strips', Icon: Wifi },
+    { id: 'logs', label: 'Logs', Icon: ScrollText },
+    { id: 'protocol', label: 'Protocol', Icon: Terminal },
+  ] as const;
+
   return (
     <div className="min-h-screen bg-[#0A0C10] text-[#E6EAF2] flex flex-col">
-      {/* Global Top Menu Bar */}
+      {/* Global Top Menu Bar + Persistent Selected-Light Control Bar */}
       <header className="sticky top-0 z-30 bg-[#0A0C10]/95 backdrop-blur border-b border-[#1D222E]">
-        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-14 flex items-center justify-between gap-6">
+        <div className="max-w-[1440px] mx-auto px-4 sm:px-6 h-12 md:h-14 flex items-center justify-between gap-3 sm:gap-6">
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
-            onClick={() => openLightSubTab(lastLightSubTab)}
+            onClick={() => setActiveTab('studio')}
             className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
           >
             Eave Studio
           </button>
 
-          {/* Zone 2: Top-Level Workspace Navigation */}
+          {/* Zone 2: Top-Level Workspace Navigation (Desktop) */}
           <nav
             aria-label="Primary workspace navigation"
-            className="flex items-center gap-6 overflow-x-auto"
+            className="hidden md:flex items-center gap-7"
           >
-            {(
-              [
-                { id: 'lights', label: 'Lights' },
-                { id: 'schedule', label: 'Schedule' },
-                { id: 'lan', label: 'LAN Output' },
-                { id: 'logs', label: 'Logs' },
-                { id: 'protocol', label: 'Protocol' },
-              ] as const
-            ).map((item) => {
-              const active =
-                item.id === 'lights' ? isLightWorkspace : activeTab === item.id;
+            {primaryTabs.map(({ id, label, Icon }) => {
+              const active = activeTab === id;
               return (
                 <button
-                  key={item.id}
+                  key={id}
                   type="button"
-                  onClick={() => {
-                    if (item.id === 'lights') {
-                      openLightSubTab(lastLightSubTab);
-                    } else {
-                      setActiveTab(item.id);
-                    }
-                  }}
-                  className={`relative py-4 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  onClick={() => setActiveTab(id)}
+                  className={`relative py-4 inline-flex items-center gap-2 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                     active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                   }`}
                 >
-                  {item.label}
+                  <Icon
+                    className={`w-4 h-4 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
+                  />
+                  <span>{label}</span>
                   {active && (
                     <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-500" />
                   )}
@@ -2940,228 +3052,284 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: Light Strip Switcher Dropdown & Primary Stream Action */}
-          <div className="flex items-center gap-2.5 shrink-0">
-            <div className="relative flex items-center">
-              <select
-                aria-label="Active light strip"
-                value={selectedStrip.id}
-                onChange={(e) => {
-                  if (e.target.value === '__manage_strips__') {
-                    setActiveTab('lan');
-                    return;
-                  }
-                  handleSelectStrip(e.target.value);
-                }}
-                className="appearance-none bg-[#151A25] hover:bg-[#1B2231] border border-[#252D3D] focus:border-amber-500 rounded-md pl-3 pr-8 py-1.5 text-xs font-medium text-[#F8FAFC] focus:outline-none cursor-pointer max-w-[200px] sm:max-w-[240px] truncate"
-              >
-                {strips.map((strip) => {
-                  const stripLive = Boolean(stripStatuses[strip.id]?.isStreaming);
-                  return (
-                    <option key={strip.id} value={strip.id}>
-                      {strip.name}
-                      {stripLive ? ' · Live' : ''}
-                    </option>
-                  );
-                })}
-                <option value="__manage_strips__">+ Manage Light Strips…</option>
-              </select>
-              <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] pointer-events-none absolute right-2.5" />
-            </div>
+          {/* Zone 3: PWA Install & Settings */}
+          <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton />
 
             <button
               type="button"
-              onClick={handleToggleStream}
-              title={
-                activeStreamingCount > 1
-                  ? `${activeStreamingCount} light strips currently streaming`
-                  : undefined
-              }
-              className={`inline-flex items-center gap-2 px-3.5 py-1.5 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                isStreaming
-                  ? 'bg-rose-600 hover:bg-rose-500 text-white'
-                  : 'bg-amber-500 hover:bg-amber-400 text-[#0A0C10]'
+              onClick={() => openSettingsSubTab(lastSettingsSubTab)}
+              aria-label="Settings"
+              aria-current={isSettingsWorkspace ? 'page' : undefined}
+              title="Settings — Manage Light Strips, Logs, Protocol"
+              className={`inline-flex items-center justify-center w-8 h-8 rounded-md border transition-colors shrink-0 cursor-pointer ${
+                isSettingsWorkspace
+                  ? 'bg-amber-500/15 border-amber-500/50 text-amber-400'
+                  : 'bg-[#151A25] hover:bg-[#1B2231] border-[#252D3D] text-[#94A3B8] hover:text-[#F8FAFC]'
               }`}
             >
-              <Radio className="w-3.5 h-3.5" />
-              <span>{isStreaming ? 'Stop Stream' : 'Stream to LAN'}</span>
+              <Settings className="w-4 h-4" />
             </button>
           </div>
         </div>
 
-        {/* Dedicated Strip-Scoped Sub-Header (Page-Connected Tabs & Live Strip Controls) */}
-        {isLightWorkspace && (
-          <div className="bg-[#0D1017] border-t border-[#1A1F2B]">
-            <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-11 pt-1.5 flex flex-wrap items-end justify-between gap-x-4 gap-y-2">
-              {/* Left: Page-Switching Tabs (physically attached to the #0A0C10 page canvas below) */}
-              <div className="flex flex-wrap items-end gap-3 min-w-0">
-                <nav
-                  aria-label="Selected light strip views"
-                  role="tablist"
-                  className="flex items-end gap-1"
+        {/* Mobile Primary Navigation Bar (always visible, full-width tap targets) */}
+        <nav
+          aria-label="Primary mobile workspace navigation"
+          className="md:hidden grid grid-cols-3 border-t border-[#1A1F2B] bg-[#0B0E14]"
+        >
+          {primaryTabs.map(({ id, label, Icon }) => {
+            const active = activeTab === id;
+            return (
+              <button
+                key={id}
+                type="button"
+                onClick={() => setActiveTab(id)}
+                className={`relative py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                  active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                }`}
+              >
+                <Icon
+                  className={`w-3.5 h-3.5 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
+                />
+                <span>{label}</span>
+                {active && (
+                  <span className="absolute bottom-0 left-3 right-3 h-0.5 bg-amber-500 rounded-full" />
+                )}
+              </button>
+            );
+          })}
+        </nav>
+
+        {/* Persistent Selected-Light Control Bar (Always Available on ALL Tabs) */}
+        <div className="bg-[#0D1017] border-t border-[#1A1F2B]">
+          <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-12 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+            {/* Core Selected-Light Controls: Light Selector, Quick On/Off, Stream, Master Brightness */}
+            <div className="flex flex-wrap items-center gap-2 sm:gap-2.5 min-w-0">
+              <div className="relative flex items-center min-w-0">
+                <select
+                  aria-label="Active light strip"
+                  value={selectedStrip.id}
+                  onChange={(e) => {
+                    if (e.target.value === '__manage_strips__') {
+                      openSettingsSubTab('lan');
+                      return;
+                    }
+                    handleSelectStrip(e.target.value);
+                  }}
+                  className="appearance-none bg-[#151A25] hover:bg-[#1B2231] border border-[#252D3D] focus:border-amber-500 rounded-md pl-2.5 pr-7 py-1 text-xs font-semibold text-[#F8FAFC] focus:outline-none cursor-pointer max-w-[145px] sm:max-w-[200px] truncate"
                 >
-                  {(
-                    [
-                      { id: 'studio', label: 'Live Edit', Icon: SlidersHorizontal },
-                      { id: 'presets', label: 'Presets', Icon: LayoutGrid },
-                    ] as const
-                  ).map(({ id, label, Icon }) => {
-                    const active = activeTab === id;
+                  {strips.map((strip) => {
+                    const st = stripStatuses[strip.id];
+                    const stripLive = Boolean(st?.isStreaming);
+                    const stripOff = !stripLive && st?.isPoweredOn === false;
                     return (
-                      <button
-                        key={id}
-                        type="button"
-                        role="tab"
-                        aria-selected={active}
-                        onClick={() => openLightSubTab(id)}
-                        className={`inline-flex items-center gap-1.5 px-4 py-2 text-xs rounded-t-md border-t-2 border-x transition-colors whitespace-nowrap cursor-pointer ${
-                          active
-                            ? 'relative z-10 -mb-px bg-[#0A0C10] text-[#F8FAFC] font-semibold border-t-amber-500 border-x-[#242B3A]'
-                            : 'text-[#94A3B8] hover:text-[#E2E8F0] hover:bg-[#131823]/80 font-medium border-t-transparent border-x-transparent'
-                        }`}
-                      >
-                        <Icon
-                          className={`w-3.5 h-3.5 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
-                        />
-                        <span>{label}</span>
-                      </button>
+                      <option key={strip.id} value={strip.id}>
+                        {strip.name}
+                        {stripLive ? ' · Live' : stripOff ? ' · Off' : ''}
+                      </option>
                     );
                   })}
-                </nav>
-
-                {/* Playback & Draft / Live Sync Action Controls */}
-                <div className="flex flex-wrap items-center gap-2 pb-1.5">
-                  <span className="h-4 w-px bg-[#202634] mr-0.5 shrink-0" aria-hidden="true" />
-
-                  <button
-                    type="button"
-                    onClick={() => setIsPlaying((p) => !p)}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#F1F5F9] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                    aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
-                  >
-                    {isPlaying ? (
-                      <Pause className="w-3.5 h-3.5 text-amber-400" />
-                    ) : (
-                      <Play className="w-3.5 h-3.5 text-amber-400" />
-                    )}
-                    <span>{isPlaying ? 'Pause' : 'Play'}</span>
-                  </button>
-
-                  <div className="flex items-center gap-1 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
-                    <button
-                      type="button"
-                      onClick={() => handleToggleDraftMode(true)}
-                      className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                        isDraftMode
-                          ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
-                          : 'text-[#64748B] hover:text-[#CBD5E1]'
-                      }`}
-                      title="Draft mode: edits update web preview only without changing physical lights"
-                    >
-                      Draft
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => handleToggleDraftMode(false)}
-                      className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
-                        !isDraftMode
-                          ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
-                          : 'text-[#64748B] hover:text-[#CBD5E1]'
-                      }`}
-                      title="Live sync mode: recalls what is currently active on the backend without pushing your draft, then syncs subsequent edits live"
-                    >
-                      Live Sync
-                    </button>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => {
-                      void handleRecallLive(true);
-                    }}
-                    disabled={isRecallingLive}
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#CBD5E1] hover:text-[#F8FAFC] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
-                    title="Recall what is currently active on the lighting backend and enter Live Sync without pushing your draft"
-                  >
-                    <RefreshCw
-                      className={`w-3.5 h-3.5 text-emerald-400 ${isRecallingLive ? 'animate-spin' : ''}`}
-                    />
-                    <span>Recall Live</span>
-                  </button>
-
-                  {isDraftMode && (
-                    <button
-                      type="button"
-                      onClick={handleGoLive}
-                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-                      title="Push your current draft preview to the physical lights"
-                    >
-                      <Zap className="w-3.5 h-3.5 fill-current" />
-                      <span>Push Live</span>
-                    </button>
-                  )}
-                </div>
+                  <option value="__manage_strips__">+ Manage Light Strips…</option>
+                </select>
+                <ChevronDown className="w-3.5 h-3.5 text-[#94A3B8] pointer-events-none absolute right-2" />
               </div>
 
-              {/* Right: Master / Solar Brightness + Active Preset Save / Combo Next Control */}
-              <div className="flex flex-wrap items-center gap-3 pb-1.5 shrink-0">
-                <div
-                  className="flex items-center gap-2"
-                  title={
-                    isSolarBrightnessActive
-                      ? `Solar Adaptive Brightness active (${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}). Click Solar to adjust on the Schedule tab.`
-                      : 'Master brightness scale for all layers on this strip'
-                  }
-                >
-                  {isSolarBrightnessActive ? (
-                    <button
-                      type="button"
-                      onClick={() => setActiveTab('schedule')}
-                      className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
-                    >
-                      <Sun className="w-3.5 h-3.5" />
-                      <span>Solar</span>
-                    </button>
-                  ) : (
-                    <label
-                      htmlFor="master-brightness"
-                      className="text-xs text-[#94A3B8] whitespace-nowrap"
-                    >
-                      Master
-                    </label>
-                  )}
-                  <input
-                    id="master-brightness"
-                    type="range"
-                    min={5}
-                    max={100}
-                    step={1}
-                    value={effectiveBrightness}
-                    disabled={isSolarBrightnessActive}
-                    onChange={(e) => setMasterBrightness(Number(e.target.value))}
-                    className={`studio-slider w-16 sm:w-22 ${
-                      isSolarBrightnessActive ? 'opacity-60 cursor-not-allowed' : ''
-                    }`}
-                  />
-                  <span
-                    className={`font-mono tabular-nums text-xs w-8 sm:w-9 text-right ${
-                      isSolarBrightnessActive ? 'text-amber-300 font-semibold' : 'text-[#CBD5E1]'
-                    }`}
+              {/* Single Quick Power Toggle Button (synced to real Govee hardware state) */}
+              <button
+                type="button"
+                disabled={powerBusy !== null}
+                aria-pressed={isPoweredOn === true}
+                onClick={() => {
+                  void sendPower(isPoweredOn !== true);
+                }}
+                title={
+                  isPoweredOn === true
+                    ? `${selectedStrip.name} is ON — click to stop stream and turn OFF`
+                    : isPoweredOn === false
+                      ? `${selectedStrip.name} is OFF — click to turn ON`
+                      : `Turn ${selectedStrip.name} ON (waiting for hardware status reply)`
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60 ${
+                  isPoweredOn === true
+                    ? 'bg-emerald-500/20 hover:bg-emerald-500/30 text-emerald-300 border-emerald-500/40'
+                    : 'bg-[#151A25] hover:bg-[#1B2231] text-[#94A3B8] hover:text-[#F8FAFC] border-[#252D3D]'
+                }`}
+              >
+                <Power
+                  className={`w-3.5 h-3.5 ${
+                    isPoweredOn === true ? 'text-emerald-400' : 'text-[#64748B]'
+                  }`}
+                />
+                <span>
+                  {powerBusy === 'on'
+                    ? 'Turning On…'
+                    : powerBusy === 'off'
+                      ? 'Turning Off…'
+                      : isPoweredOn === true
+                        ? 'On'
+                        : 'Off'}
+                </span>
+              </button>
+
+              {/* Quick Stream Toggle */}
+              <button
+                type="button"
+                onClick={handleToggleStream}
+                title={
+                  activeStreamingCount > 1
+                    ? `${activeStreamingCount} light strips currently streaming`
+                    : isStreaming
+                      ? `Stop streaming effects to ${selectedStrip.name}`
+                      : `Stream live effects to ${selectedStrip.name}`
+                }
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isStreaming
+                    ? 'bg-rose-600 hover:bg-rose-500 text-white'
+                    : 'bg-amber-500 hover:bg-amber-400 text-[#0A0C10]'
+                }`}
+              >
+                <Radio className="w-3.5 h-3.5" />
+                <span className="hidden sm:inline">
+                  {isStreaming ? 'Stop Stream' : 'Stream'}
+                </span>
+              </button>
+
+              {/* Persistent Master / Solar Brightness Slider */}
+              <div
+                className="flex items-center gap-2 pl-1"
+                title={
+                  isSolarBrightnessActive
+                    ? `Solar Adaptive Brightness active (${solarBrightnessState.brightness}% · ${solarBrightnessState.phaseLabel}). Click Solar to adjust on the Schedule tab.`
+                    : isActiveCombo
+                      ? 'Brightness is locked while a rotation preset is active. Click Edit to switch to the current preset.'
+                      : `Master brightness for ${selectedStrip.name}`
+                }
+              >
+                {isSolarBrightnessActive ? (
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab('schedule')}
+                    className="inline-flex items-center gap-1 text-xs font-medium text-amber-300 hover:text-amber-200 whitespace-nowrap cursor-pointer"
                   >
-                    {effectiveBrightness}%
-                  </span>
+                    <Sun className="w-3.5 h-3.5" />
+                    <span>Solar</span>
+                  </button>
+                ) : (
+                  <label
+                    htmlFor="master-brightness"
+                    className="text-xs text-[#94A3B8] whitespace-nowrap"
+                  >
+                    Brightness
+                  </label>
+                )}
+                <input
+                  id="master-brightness"
+                  type="range"
+                  min={5}
+                  max={100}
+                  step={1}
+                  value={effectiveBrightness}
+                  disabled={isSolarBrightnessActive || isActiveCombo}
+                  onChange={(e) => {
+                    if (!isActiveCombo) setMasterBrightness(Number(e.target.value));
+                  }}
+                  className={`studio-slider w-20 sm:w-24 ${
+                    isSolarBrightnessActive || isActiveCombo ? 'opacity-60 cursor-not-allowed' : ''
+                  }`}
+                />
+                <span
+                  className={`font-mono tabular-nums text-xs w-8 text-right ${
+                    isSolarBrightnessActive ? 'text-amber-300 font-semibold' : 'text-[#CBD5E1]'
+                  }`}
+                >
+                  {effectiveBrightness}%
+                </span>
+              </div>
+            </div>
+
+            {/* Right: Live / Optional Draft Mode, Preview Playback, and Active Preset Controls */}
+            {isLightWorkspace && (
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => setIsPlaying((p) => !p)}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#F1F5F9] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                  aria-label={isPlaying ? 'Pause simulation' : 'Play simulation'}
+                  title={isPlaying ? 'Pause preview animation' : 'Play preview animation'}
+                >
+                  {isPlaying ? (
+                    <Pause className="w-3.5 h-3.5 text-amber-400" />
+                  ) : (
+                    <Play className="w-3.5 h-3.5 text-amber-400" />
+                  )}
+                  <span className="hidden xl:inline">{isPlaying ? 'Pause' : 'Play'}</span>
+                </button>
+
+                <div className="flex items-center gap-0.5 bg-[#0A0C10] border border-[#202634] rounded-md p-0.5">
+                  <button
+                    type="button"
+                    onClick={() => handleToggleDraftMode(false)}
+                    className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                      !isDraftMode
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                        : 'text-[#64748B] hover:text-[#CBD5E1] border border-transparent'
+                    }`}
+                    title="Default Live mode: edits sync directly to your light strip"
+                  >
+                    Live
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleToggleDraftMode(true)}
+                    className={`px-2 py-0.5 text-xs font-medium rounded transition-colors whitespace-nowrap cursor-pointer ${
+                      isDraftMode
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30'
+                        : 'text-[#64748B] hover:text-[#CBD5E1] border border-transparent'
+                    }`}
+                    title="Optional Draft mode: experiment in the preview without changing physical lights until you click Push Live"
+                  >
+                    Draft
+                  </button>
                 </div>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    void handleRecallLive(true);
+                  }}
+                  disabled={isRecallingLive}
+                  className="inline-flex items-center gap-1.5 px-2 py-1 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#CBD5E1] hover:text-[#F8FAFC] border border-[#2B3345] transition-colors whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-60"
+                  title="Recall active state from the server without pushing local edits"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 text-emerald-400 ${isRecallingLive ? 'animate-spin' : ''}`}
+                  />
+                  <span className="hidden xl:inline">Recall</span>
+                </button>
+
+                {isDraftMode && (
+                  <button
+                    type="button"
+                    onClick={handleGoLive}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold rounded-md bg-emerald-600 hover:bg-emerald-500 text-white shadow transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+                    title="Push your current draft preview to the physical lights"
+                  >
+                    <Zap className="w-3.5 h-3.5 fill-current" />
+                    <span>Push Live</span>
+                  </button>
+                )}
 
                 {activePresetName && (
                   <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#131823] border border-[#232936] text-xs">
-                    {activePreset && isComboPreset(activePreset) ? (
+                    {isActiveCombo ? (
                       <>
                         <Repeat className="w-3.5 h-3.5 text-amber-400 shrink-0" />
-                        <span className="font-semibold text-amber-300 truncate max-w-[120px]">
+                        <span className="font-semibold text-amber-300 truncate max-w-[110px]">
                           {activePresetName}
                         </span>
                         {activeComboSubPreset && (
-                          <span className="text-[#94A3B8] truncate max-w-[120px] hidden sm:inline">
+                          <span className="text-[#94A3B8] truncate max-w-[110px] hidden lg:inline">
                             · {activeComboSubPreset.name}
                           </span>
                         )}
@@ -3169,22 +3337,35 @@ export default function App() {
                           type="button"
                           onClick={handleSkipComboNext}
                           className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border border-amber-500/30 transition-colors cursor-pointer"
-                          title="Skip to the next preset in this combo"
+                          title="Skip to the next preset in this rotation"
                         >
                           <SkipForward className="w-3 h-3" />
                           <span>Next</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={handleEditCurrentComboPreset}
+                          className="inline-flex items-center gap-1 px-2 py-0.5 text-xs font-semibold rounded bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer"
+                          title={
+                            activeComboSubPreset
+                              ? `Stop rotation and switch to "${activeComboSubPreset.name}" to edit its effects`
+                              : 'Stop rotation to edit effects'
+                          }
+                        >
+                          <Pencil className="w-3 h-3" />
+                          <span>Edit</span>
+                        </button>
                       </>
                     ) : (
                       <>
-                        <span className="text-[#64748B]">Preset:</span>
-                        <span className="font-semibold text-amber-300 truncate max-w-[140px]">
+                        <span className="text-[#64748B] hidden sm:inline">Preset:</span>
+                        <span className="font-semibold text-amber-300 truncate max-w-[125px]">
                           {activePresetName}
                         </span>
                         <button
                           type="button"
                           onClick={handleSaveActivePresetChanges}
-                          className={`inline-flex items-center justify-center gap-1 min-w-[92px] px-2 py-0.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                          className={`inline-flex items-center justify-center gap-1 min-w-[84px] px-2 py-0.5 text-xs font-semibold rounded border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
                             presetSavedFlash
                               ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
                               : 'bg-[#1D2434] hover:bg-[#252E42] text-amber-400 border-amber-500/30'
@@ -3205,9 +3386,9 @@ export default function App() {
                   </div>
                 )}
               </div>
-            </div>
+            )}
           </div>
-        )}
+        </div>
       </header>
 
       {/* Main Content Container */}
@@ -3227,36 +3408,88 @@ export default function App() {
 
         {/* Workspace Tab Views */}
         {activeTab === 'studio' && (
-          <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
-            <div className="lg:col-span-4 xl:col-span-4">
-              <LayerStackPanel
-                layers={layers}
-                selectedLayerId={selectedLayer?.id || ''}
-                onSelectLayer={setSelectedLayerId}
-                onAddLayer={handleAddLayer}
-                onToggleEnabled={handleToggleEnabled}
-                onToggleSolo={handleToggleSolo}
-                onMoveLayer={handleMoveLayer}
-                onDuplicateLayer={handleDuplicateLayer}
-                onDeleteLayer={handleDeleteLayer}
-              />
-            </div>
+          <div className="flex flex-col gap-4">
+            {isActiveCombo && (
+              <div className="flex flex-wrap items-center justify-between gap-3 px-4 py-3 rounded-lg bg-[#141923] border border-amber-500/35">
+                <div className="flex items-start sm:items-center gap-3 min-w-0">
+                  <div className="w-8 h-8 rounded-md bg-amber-500/15 border border-amber-500/30 flex items-center justify-center shrink-0">
+                    <Lock className="w-4 h-4 text-amber-400" />
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-semibold text-[#F8FAFC] flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                      <span>Rotation Active: {activePresetName}</span>
+                      {activeComboSubPreset && (
+                        <span className="text-xs font-medium text-amber-300">
+                          · Now playing {activeComboSubPreset.name}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-[#94A3B8] mt-0.5">
+                      Effects are locked while a rotation preset is running. Switch to the current preset to make changes.
+                    </p>
+                  </div>
+                </div>
 
-            <div className="lg:col-span-8 xl:col-span-8">
-              <LayerInspector
-                layer={selectedLayer}
-                ledCount={device.ledCount}
-                layers={layers}
-                onSelectLayer={setSelectedLayerId}
-                onUpdateLayer={handleUpdateLayer}
-                onUpdateParam={handleUpdateParam}
-                onChangeEffectType={handleChangeEffectType}
-                onResetLayerParams={handleResetLayerParams}
-                palette={colorPalette}
-                onAddSwatch={handleAddPaletteSwatch}
-                onRemoveSwatch={handleRemovePaletteSwatch}
-                onResetPalette={handleResetPalette}
-              />
+                <div className="flex items-center gap-2 shrink-0">
+                  {activeComboSteps.length > 1 && (
+                    <button
+                      type="button"
+                      onClick={handleSkipComboNext}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-[#1B2130] hover:bg-[#232A3C] text-[#E2E8F0] border border-[#2B3345] transition-colors cursor-pointer"
+                    >
+                      <SkipForward className="w-3.5 h-3.5 text-amber-400" />
+                      <span>Next</span>
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={handleEditCurrentComboPreset}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-semibold rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors cursor-pointer"
+                  >
+                    <Pencil className="w-3.5 h-3.5" />
+                    <span>
+                      {activeComboSubPreset
+                        ? `Edit ${activeComboSubPreset.name}`
+                        : 'Edit Current Preset'}
+                    </span>
+                  </button>
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+              <div className="lg:col-span-4 xl:col-span-4">
+                <LayerStackPanel
+                  layers={layers}
+                  selectedLayerId={selectedLayer?.id || ''}
+                  readOnly={isActiveCombo}
+                  onSelectLayer={setSelectedLayerId}
+                  onAddLayer={handleAddLayer}
+                  onToggleEnabled={handleToggleEnabled}
+                  onToggleSolo={handleToggleSolo}
+                  onMoveLayer={handleMoveLayer}
+                  onDuplicateLayer={handleDuplicateLayer}
+                  onDeleteLayer={handleDeleteLayer}
+                />
+              </div>
+
+              <div className="lg:col-span-8 xl:col-span-8">
+                <LayerInspector
+                  layer={selectedLayer}
+                  ledCount={device.ledCount}
+                  layers={layers}
+                  readOnly={isActiveCombo}
+                  onSelectLayer={setSelectedLayerId}
+                  onUpdateLayer={handleUpdateLayer}
+                  onUpdateParam={handleUpdateParam}
+                  onChangeEffectType={handleChangeEffectType}
+                  onResetLayerParams={handleResetLayerParams}
+                  palette={colorPalette}
+                  onAddSwatch={handleAddPaletteSwatch}
+                  onRemoveSwatch={handleRemovePaletteSwatch}
+                  onResetPalette={handleResetPalette}
+                />
+              </div>
             </div>
           </div>
         )}
@@ -3295,65 +3528,114 @@ export default function App() {
           />
         )}
 
-        {activeTab === 'lan' && (
-          <LanBridgePanel
-            strips={strips}
-            selectedStripId={selectedStrip.id}
-            stripStatuses={stripStatuses}
-            onSelectStrip={handleSelectStrip}
-            onAddStrip={handleAddStrip}
-            onRenameStrip={handleRenameStrip}
-            onDeleteStrip={(id) => {
-              void handleDeleteStrip(id);
-            }}
-            onToggleStripStream={(id) => {
-              void handleToggleStripStream(id);
-            }}
-            device={device}
-            onUpdateDevice={setDevice}
-            isStreaming={isStreaming}
-            onToggleStream={handleToggleStream}
-            onSendRazerMode={sendRazerMode}
-            onSendPower={sendPower}
-            onTestDeviceStatus={testDeviceStatus}
-            isTestingIp={isTestingIp}
-            ipStatusResult={ipStatusResult}
-            onDiscoverDevices={handleDiscoverDevices}
-            discoveredDevices={discoveredDevices}
-            isScanning={isScanning}
-            lastError={lastError}
-            framesSent={framesSent}
-            layers={layers}
-            masterBrightness={masterBrightness}
-            activeSceneName={activeSceneName}
-            isCloudHosted={isCloudHosted}
-            isInIframe={isInIframe}
-            bridgeConnected={bridgeConnected}
-            bridgeUrl={bridgeUrl}
-            bridgeInterfaces={bridgeInterfaces}
-            bridgeError={bridgeError}
-            isCheckingBridge={isCheckingBridge}
-            onCheckLocalBridge={() => checkLocalBridge(false)}
-          />
-        )}
+        {isSettingsWorkspace && (
+          <section className="flex flex-col gap-5" aria-label="Settings">
+            <div className="border-b border-[#1D222E]">
+              <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-2 pb-3">
+                <div>
+                  <h1 className="font-display text-lg font-semibold text-[#F8FAFC] flex items-center gap-2">
+                    <Settings className="w-4 h-4 text-amber-400" />
+                    <span>Settings</span>
+                  </h1>
+                  <p className="text-xs text-[#94A3B8] mt-0.5">
+                    Configure light strips and LAN output, review activity logs, or inspect raw UDP packets.
+                  </p>
+                </div>
+              </div>
 
-        {activeTab === 'logs' && (
-          <ActivityLogPanel
-            onRecallLive={() => {
-              void handleRecallLive(true);
-            }}
-            isRecallingLive={isRecallingLive}
-          />
-        )}
+              <nav
+                aria-label="Settings sections"
+                role="tablist"
+                className="flex items-center gap-1 sm:gap-2 overflow-x-auto -mb-px"
+              >
+                {settingsTabs.map(({ id, label, Icon }) => {
+                  const active = activeTab === id;
+                  return (
+                    <button
+                      key={id}
+                      type="button"
+                      role="tab"
+                      aria-selected={active}
+                      onClick={() => openSettingsSubTab(id)}
+                      className={`relative inline-flex items-center gap-2 px-3.5 py-2.5 text-sm font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                        active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
+                      }`}
+                    >
+                      <Icon
+                        className={`w-4 h-4 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
+                      />
+                      <span>{label}</span>
+                      {active && (
+                        <span className="absolute bottom-0 left-0 right-0 h-0.5 bg-amber-500" />
+                      )}
+                    </button>
+                  );
+                })}
+              </nav>
+            </div>
 
-        {activeTab === 'protocol' && (
-          <ProtocolInspectorPanel
-            device={device}
-            latestPacket={latestPacket}
-            packetLog={packetLog}
-          />
+            {activeTab === 'lan' && (
+              <LanBridgePanel
+                strips={strips}
+                selectedStripId={selectedStrip.id}
+                stripStatuses={stripStatuses}
+                onSelectStrip={handleSelectStrip}
+                onAddStrip={handleAddStrip}
+                onRenameStrip={handleRenameStrip}
+                onDeleteStrip={(id) => {
+                  void handleDeleteStrip(id);
+                }}
+                onToggleStripStream={(id) => {
+                  void handleToggleStripStream(id);
+                }}
+                device={device}
+                onUpdateDevice={setDevice}
+                isStreaming={isStreaming}
+                onToggleStream={handleToggleStream}
+                onSendRazerMode={sendRazerMode}
+                onSendPower={sendPower}
+                onTestDeviceStatus={testDeviceStatus}
+                isTestingIp={isTestingIp}
+                ipStatusResult={ipStatusResult}
+                onDiscoverDevices={handleDiscoverDevices}
+                discoveredDevices={discoveredDevices}
+                isScanning={isScanning}
+                lastError={lastError}
+                framesSent={framesSent}
+                layers={layers}
+                masterBrightness={masterBrightness}
+                activeSceneName={activeSceneName}
+                isCloudHosted={isCloudHosted}
+                isInIframe={isInIframe}
+                bridgeConnected={bridgeConnected}
+                bridgeUrl={bridgeUrl}
+                bridgeInterfaces={bridgeInterfaces}
+                bridgeError={bridgeError}
+                isCheckingBridge={isCheckingBridge}
+                onCheckLocalBridge={() => checkLocalBridge(false)}
+              />
+            )}
+
+            {activeTab === 'logs' && (
+              <ActivityLogPanel
+                onRecallLive={() => {
+                  void handleRecallLive(true);
+                }}
+                isRecallingLive={isRecallingLive}
+              />
+            )}
+
+            {activeTab === 'protocol' && (
+              <ProtocolInspectorPanel
+                device={device}
+                latestPacket={latestPacket}
+                packetLog={packetLog}
+              />
+            )}
+          </section>
         )}
       </main>
+      <OfflineIndicator />
     </div>
   );
 }

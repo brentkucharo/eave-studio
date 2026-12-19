@@ -1,5 +1,6 @@
 import dgram from 'node:dgram';
 import fs from 'node:fs';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -529,6 +530,8 @@ interface StripRuntime {
   timer: ReturnType<typeof setInterval> | null;
   fps: number;
   framesSent: number;
+  isPoweredOn: boolean | null;
+  lastPowerCommandAt: number;
   activeRuleName: string | null;
   comboPresetId: string | null;
   comboStepIndex: number;
@@ -549,6 +552,8 @@ function getOrCreateRuntime(stripId: string): StripRuntime {
       timer: null,
       fps: 20,
       framesSent: 0,
+      isPoweredOn: null,
+      lastPowerCommandAt: 0,
       activeRuleName: null,
       comboPresetId: null,
       comboStepIndex: 0,
@@ -615,6 +620,7 @@ function buildStripStatuses(): Record<string, StripRuntimeStatus> {
       name: strip.name,
       ip: strip.device.ip,
       isStreaming: Boolean(rt?.timer),
+      isPoweredOn: rt?.timer ? true : (rt?.isPoweredOn ?? null),
       framesSent: rt?.framesSent ?? 0,
       comboStepIndex: rt?.comboStepIndex ?? strip.comboStepIndex ?? 0,
       activePresetId: strip.activePresetId,
@@ -826,6 +832,8 @@ function attachStripInterval(stripId: string): void {
 
   const fps = Math.max(5, Math.min(30, Number(strip.device.fps) || 20));
   rt.fps = fps;
+  rt.isPoweredOn = true;
+  rt.lastPowerCommandAt = Date.now();
   const intervalMs = Math.max(33, Math.round(1000 / fps));
   let lastTs = Date.now();
 
@@ -880,6 +888,8 @@ async function startHardwareBrightnessFadeIn(
   if (!isValidPrivateLanIp(strip.device.ip)) return;
 
   stopStripStream(strip.id, true, true);
+  rt.isPoweredOn = true;
+  rt.lastPowerCommandAt = Date.now();
   await sendUdpPayload(strip.device.ip, buildBrightnessCommand(1)).catch(() => {});
   await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
 
@@ -1045,6 +1055,9 @@ async function executeScheduledRuleHeadless(
   if (rule.action === 'turn_off') {
     for (const strip of targetStrips) {
       stopStripStream(strip.id, true, true);
+      const rt = getOrCreateRuntime(strip.id);
+      rt.isPoweredOn = false;
+      rt.lastPowerCommandAt = Date.now();
       await sendUdpPayload(strip.device.ip, buildPowerCommand(false)).catch(() => {});
     }
     console.log(`[Scheduler] Executed "${rule.name}" -> Turned OFF ${targetNames}`);
@@ -1077,6 +1090,9 @@ async function executeScheduledRuleHeadless(
 
     for (const strip of targetStrips) {
       stopStripStream(strip.id, true, true);
+      const rt = getOrCreateRuntime(strip.id);
+      rt.isPoweredOn = true;
+      rt.lastPowerCommandAt = Date.now();
       await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
     }
     console.log(`[Scheduler] Executed "${rule.name}" -> Turned ON ${targetNames}`);
@@ -1202,6 +1218,83 @@ if (!isCloudHosted) {
       }
     }
   }, 10000);
+
+  // Periodically poll real Govee hardware power state via LAN devStatus (4003 -> 4002)
+  let isPollingStripPower = false;
+  const pollAllStripsPowerStatus = () => {
+    if (isPollingStripPower) return;
+    const uniqueIps = Array.from(
+      new Set(
+        serverState.strips
+          .map((s) => s.device.ip)
+          .filter((ip) => isValidPrivateLanIp(ip))
+      )
+    );
+    if (uniqueIps.length === 0) return;
+
+    isPollingStripPower = true;
+    const pendingIps = new Set(uniqueIps);
+    const listener = dgram.createSocket({ type: 'udp4', reuseAddr: true });
+    let closed = false;
+    let timeoutHandle: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (closed) return;
+      closed = true;
+      isPollingStripPower = false;
+      if (timeoutHandle) clearTimeout(timeoutHandle);
+      try {
+        listener.close();
+      } catch {
+        // ignore
+      }
+    };
+
+    listener.on('error', () => {
+      cleanup();
+    });
+
+    listener.on('message', (msg, rinfo) => {
+      if (!pendingIps.has(rinfo.address)) return;
+      try {
+        const parsed = JSON.parse(msg.toString('utf8'));
+        if (parsed?.msg?.cmd === 'devStatus' && parsed?.msg?.data) {
+          const onOff = parsed.msg.data.onOff;
+          if (typeof onOff === 'number') {
+            const now = Date.now();
+            for (const s of serverState.strips) {
+              if (s.device.ip !== rinfo.address) continue;
+              const rt = getOrCreateRuntime(s.id);
+              if (now - rt.lastPowerCommandAt > 2500) {
+                rt.isPoweredOn = onOff === 1;
+              }
+            }
+          }
+          pendingIps.delete(rinfo.address);
+          if (pendingIps.size === 0) {
+            cleanup();
+          }
+        }
+      } catch {
+        // ignore malformed replies
+      }
+    });
+
+    try {
+      listener.bind(GOVEE_DISCOVERY_LISTEN_PORT, '0.0.0.0', () => {
+        const payload = JSON.stringify({ msg: { cmd: 'devStatus', data: {} } });
+        for (const ip of uniqueIps) {
+          sendUdpPayload(ip, payload).catch(() => {});
+        }
+        timeoutHandle = setTimeout(cleanup, 1200);
+      });
+    } catch {
+      cleanup();
+    }
+  };
+
+  setTimeout(pollAllStripsPowerStatus, 1500);
+  setInterval(pollAllStripsPowerStatus, 10000);
 }
 
 function sanitizeScheduleConfig(raw: unknown): ScheduleConfig | null {
@@ -2064,7 +2157,22 @@ app.post('/api/govee/dev-status', async (req, res) => {
     try {
       const parsed = JSON.parse(msg.toString('utf8'));
       if (parsed?.msg?.cmd === 'devStatus' && parsed?.msg?.data) {
-        done({ reachable: true, ip, status: parsed.msg.data });
+        const onOff = parsed.msg.data.onOff;
+        if (typeof onOff === 'number') {
+          const matching =
+            typeof req.body?.stripId === 'string'
+              ? serverState.strips.filter((s) => s.id === req.body.stripId)
+              : serverState.strips.filter((s) => s.device.ip === ip);
+          for (const s of matching) {
+            getOrCreateRuntime(s.id).isPoweredOn = onOff === 1;
+          }
+        }
+        done({
+          reachable: true,
+          ip,
+          status: parsed.msg.data,
+          stripStatuses: buildStripStatuses(),
+        });
       }
     } catch {
       // ignore
@@ -2201,6 +2309,12 @@ app.post('/api/govee/power', async (req, res) => {
 
   try {
     const bytesSent = await sendUdpPayload(ip, json);
+    const now = Date.now();
+    for (const s of matchingStrips) {
+      const rt = getOrCreateRuntime(s.id);
+      rt.isPoweredOn = on;
+      rt.lastPowerCommandAt = now;
+    }
     recordActivityLog(
       'user',
       'power',
@@ -2329,26 +2443,49 @@ function resolveStaticDistDir(): string {
 async function startServer() {
   const distDir = resolveStaticDistDir();
   const bindHost = process.env.HOST || '0.0.0.0';
+  const server = http.createServer(app);
 
   if (!isProd) {
     const vitePkg = 'vite';
     const { createServer: createViteServer } = await import(/* @vite-ignore */ vitePkg);
+    const hmrDisabled = process.env.DISABLE_HMR === 'true';
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        hmr: { server },
+        ...(hmrDisabled ? { watch: null } : {}),
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
   } else if (fs.existsSync(distDir)) {
     console.log(`[Eave Studio] Serving static UI from ${distDir}`);
-    app.use(express.static(distDir));
-    app.get('*', (_req, res) => {
+    app.use(
+      express.static(distDir, {
+        setHeaders: (res, filePath) => {
+          const base = path.basename(filePath);
+          if (base.endsWith('.webmanifest')) {
+            res.setHeader('Content-Type', 'application/manifest+json; charset=utf-8');
+            res.setHeader('Cache-Control', 'no-cache');
+          } else if (base === 'sw.js' || base === 'registerSW.js' || base === 'index.html') {
+            res.setHeader('Cache-Control', 'no-cache');
+          }
+        },
+      })
+    );
+    app.get('*', (req, res) => {
+      if (req.path.startsWith('/api/')) {
+        res.status(404).json({ error: 'API endpoint not found' });
+        return;
+      }
+      res.setHeader('Cache-Control', 'no-cache');
       res.sendFile(path.join(distDir, 'index.html'));
     });
   } else {
     console.warn(`[Eave Studio] Static dist directory not found at ${distDir}`);
   }
 
-  const server = app.listen(PORT, bindHost, () => {
+  server.listen(PORT, bindHost, () => {
     console.log(`Eave Studio server listening on http://${bindHost}:${PORT}`);
   });
   server.on('error', (err) => {

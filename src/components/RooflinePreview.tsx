@@ -1,5 +1,5 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Moon, Pin, PinOff, Sun } from 'lucide-react';
+import { Maximize2, Minimize2, Moon, Pin, PinOff, Settings, Sun } from 'lucide-react';
 import type { RGB, StripPreviewSettings } from '../types/lighting';
 
 interface RooflinePreviewProps {
@@ -7,9 +7,9 @@ interface RooflinePreviewProps {
   ledCount: number;
   previewSettings: StripPreviewSettings;
   onUpdatePreviewSettings: (patch: Partial<StripPreviewSettings>) => void;
-  kitLabel: string;
-  activeLayerCount: number;
-  isStreaming: boolean;
+  kitLabel?: string;
+  activeLayerCount?: number;
+  isStreaming?: boolean;
 }
 
 interface LedPoint {
@@ -338,10 +338,9 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   previewSettings,
   onUpdatePreviewSettings,
   kitLabel,
-  activeLayerCount,
-  isStreaming,
 }) => {
   const { mode: previewMode, beamThrow, ambient, isCompact, isPinned } = previewSettings;
+  const [showSettings, setShowSettings] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ledPointsRef = useRef<LedPoint[]>([]);
@@ -884,110 +883,10 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
     <section
       className={`flex flex-col border border-[#202634] bg-[#0D1017] rounded-lg overflow-hidden transition-shadow ${
         isPinned
-          ? 'sticky top-[100px] z-20 shadow-[0_14px_32px_rgba(0,0,0,0.85)]'
+          ? 'sticky top-[148px] md:top-[108px] z-20 shadow-[0_14px_32px_rgba(0,0,0,0.85)]'
           : ''
       }`}
     >
-      {/* Preview-Only Control Bar */}
-      <div className="flex items-center justify-between gap-2.5 px-3 py-2 sm:px-4 sm:py-2.5 border-b border-[#1D222E] bg-[#11151E] overflow-x-auto">
-        <div className="flex items-center gap-2 min-w-0 shrink-0">
-          <span className="text-xs text-[#94A3B8] truncate">
-            {kitLabel} · {activeLayerCount} {activeLayerCount === 1 ? 'layer' : 'layers'}
-          </span>
-        </div>
-
-        <div className="flex items-center gap-2 sm:gap-3.5 shrink-0">
-
-          {/* Preview Beam Throw / Color Mixing Spread */}
-          <div
-            className="flex items-center gap-2"
-            title="Adjust preview beam throw width to match how much neighboring lights overlap and mix on your wall"
-          >
-            <label htmlFor="preview-beam-throw" className="text-xs text-[#94A3B8] whitespace-nowrap">
-              Throw
-            </label>
-            <input
-              id="preview-beam-throw"
-              type="range"
-              min={60}
-              max={220}
-              step={5}
-              value={beamThrow}
-              onChange={(e) => onUpdatePreviewSettings({ beamThrow: Number(e.target.value) })}
-              className="studio-slider w-16 lg:w-20"
-            />
-            <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-9 text-right">
-              {beamThrow}%
-            </span>
-          </div>
-
-          {/* Ambient backdrop toggle */}
-          <button
-            type="button"
-            onClick={() =>
-              onUpdatePreviewSettings({ ambient: ambient === 'night' ? 'dusk' : 'night' })
-            }
-            className="inline-flex items-center gap-1.5 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md hover:bg-[#1B2130] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title="Toggle night or dusk architectural backdrop"
-          >
-            {ambient === 'night' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">{ambient === 'night' ? 'Night' : 'Dusk'}</span>
-          </button>
-
-          {/* View Mode Segmented Control */}
-          <div className="flex items-center p-0.5 bg-[#0A0C10] border border-[#202634] rounded-md">
-            {(
-              [
-                { id: 'house', label: 'House' },
-                { id: 'strip', label: 'Linear' },
-                { id: 'ledstrip', label: 'LED Strip' },
-                { id: 'grid', label: 'Grid' },
-              ] as const
-            ).map((item) => (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => onUpdatePreviewSettings({ mode: item.id })}
-                className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-                  previewMode === item.id
-                    ? 'bg-[#1D2434] text-[#F8FAFC]'
-                    : 'text-[#64748B] hover:text-[#CBD5E1]'
-                }`}
-              >
-                {item.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Compact / Tall Preview Size Toggle */}
-          <button
-            type="button"
-            onClick={() => onUpdatePreviewSettings({ isCompact: !isCompact })}
-            className="inline-flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md hover:bg-[#1B2130] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-            title={isCompact ? 'Expand preview height' : 'Compact preview height'}
-            aria-label={isCompact ? 'Expand preview height' : 'Compact preview height'}
-          >
-            {isCompact ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
-            <span className="hidden lg:inline">{isCompact ? 'Expand' : 'Compact'}</span>
-          </button>
-
-          {/* Pin / Unpin Preview Toggle */}
-          <button
-            type="button"
-            onClick={() => onUpdatePreviewSettings({ isPinned: !isPinned })}
-            className={`inline-flex items-center gap-1 px-2 py-1 sm:px-2.5 sm:py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
-              isPinned
-                ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
-                : 'bg-[#0A0C10] text-[#94A3B8] border-[#202634] hover:text-[#F1F5F9]'
-            }`}
-            title={isPinned ? 'Pinned to top while scrolling (click to unpin)' : 'Pin preview to top while scrolling'}
-          >
-            {isPinned ? <Pin className="w-3.5 h-3.5" /> : <PinOff className="w-3.5 h-3.5" />}
-            <span className="hidden sm:inline">{isPinned ? 'Pinned' : 'Pin'}</span>
-          </button>
-        </div>
-      </div>
-
       {/* Live Canvas Stage */}
       <div
         ref={containerRef}
@@ -1000,38 +899,141 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           className="w-full h-full block cursor-crosshair"
         />
 
-        {/* Quiet Corner Probe HUD (only on hover or quiet instruction) */}
-        <div className="pointer-events-none absolute bottom-2 sm:bottom-3 left-3 sm:left-4 right-3 sm:right-4 flex items-center justify-between text-xs font-mono tabular-nums">
-          {hoveredLed ? (
-            <div className="inline-flex items-center gap-2 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded bg-[#0A0C10]/85 border border-[#232936] text-[#E2E8F0]">
-              <span
-                className="w-2.5 h-2.5 rounded-xs shrink-0 border border-white/20"
-                style={{ backgroundColor: hoveredLed.hex }}
-              />
-              <span>LED #{hoveredLed.index + 1}</span>
-              <span className="hidden sm:inline text-[#64748B]">·</span>
-              <span className="hidden sm:inline text-[#94A3B8]">
-                RGB({hoveredLed.rgb.r}, {hoveredLed.rgb.g}, {hoveredLed.rgb.b})
-              </span>
-              <span className="text-[#64748B]">·</span>
-              <span className="text-amber-300">{hoveredLed.hex}</span>
-            </div>
-          ) : (
-            <span className="hidden sm:inline text-[#64748B] bg-[#0A0C10]/65 px-2 py-0.5 rounded">
-              {previewMode === 'ledstrip'
-                ? 'Hover any LED on the strip to inspect live RGB output'
-                : 'Hover any roofline puck to inspect live RGB output'}
+        {/* Corner Preview Controls: Settings + Pin */}
+        <div className="absolute top-2.5 right-2.5 z-10 flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setShowSettings((prev) => !prev)}
+            aria-expanded={showSettings}
+            aria-label="Preview settings"
+            title={showSettings ? 'Hide preview settings' : 'Preview settings'}
+            className={`inline-flex items-center justify-center w-8 h-8 rounded-md border backdrop-blur-sm transition-colors cursor-pointer ${
+              showSettings
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                : 'bg-[#0A0C10]/75 text-[#CBD5E1] border-[#252D3D]/90 hover:text-[#F8FAFC] hover:bg-[#141A26]/90'
+            }`}
+          >
+            <Settings className="w-4 h-4" />
+          </button>
+
+          <button
+            type="button"
+            onClick={() => onUpdatePreviewSettings({ isPinned: !isPinned })}
+            aria-pressed={isPinned}
+            aria-label={isPinned ? 'Unpin preview' : 'Pin preview'}
+            title={isPinned ? 'Unpin preview' : 'Pin preview to top while scrolling'}
+            className={`inline-flex items-center justify-center w-8 h-8 rounded-md border backdrop-blur-sm transition-colors cursor-pointer ${
+              isPinned
+                ? 'bg-amber-500/20 text-amber-300 border-amber-500/45'
+                : 'bg-[#0A0C10]/75 text-[#CBD5E1] border-[#252D3D]/90 hover:text-[#F8FAFC] hover:bg-[#141A26]/90'
+            }`}
+          >
+            {isPinned ? <Pin className="w-4 h-4" /> : <PinOff className="w-4 h-4" />}
+          </button>
+        </div>
+
+        {/* Transient LED Hover Probe (only visible while actively hovering a puck/LED) */}
+        {hoveredLed && (
+          <div className="pointer-events-none absolute bottom-2.5 left-3 z-10 inline-flex items-center gap-2 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded bg-[#0A0C10]/85 border border-[#232936] text-xs font-mono tabular-nums text-[#E2E8F0]">
+            <span
+              className="w-2.5 h-2.5 rounded-xs shrink-0 border border-white/20"
+              style={{ backgroundColor: hoveredLed.hex }}
+            />
+            <span>LED #{hoveredLed.index + 1}</span>
+            <span className="hidden sm:inline text-[#64748B]">·</span>
+            <span className="hidden sm:inline text-[#94A3B8]">
+              RGB({hoveredLed.rgb.r}, {hoveredLed.rgb.g}, {hoveredLed.rgb.b})
+            </span>
+            <span className="text-[#64748B]">·</span>
+            <span className="text-amber-300">{hoveredLed.hex}</span>
+          </div>
+        )}
+      </div>
+
+      {/* Collapsible Preview Controls Drawer */}
+      {showSettings && (
+        <div className="flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 sm:px-4 border-t border-[#1D222E] bg-[#11151E]">
+          {kitLabel && (
+            <span className="text-xs text-[#94A3B8] truncate">
+              {kitLabel}
             </span>
           )}
 
-          {isStreaming && (
-            <div className="inline-flex items-center gap-2 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded bg-[#0A0C10]/85 border border-emerald-500/30 text-emerald-400 ml-auto">
-              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400" />
-              <span>LAN Live</span>
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3.5 ml-auto">
+            {/* View Mode Segmented Control */}
+            <div className="flex items-center p-0.5 bg-[#0A0C10] border border-[#202634] rounded-md">
+              {(
+                [
+                  { id: 'house', label: 'House' },
+                  { id: 'strip', label: 'Linear' },
+                  { id: 'ledstrip', label: 'LED Strip' },
+                  { id: 'grid', label: 'Grid' },
+                ] as const
+              ).map((item) => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => onUpdatePreviewSettings({ mode: item.id })}
+                  className={`px-2 sm:px-2.5 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    previewMode === item.id
+                      ? 'bg-[#1D2434] text-[#F8FAFC]'
+                      : 'text-[#64748B] hover:text-[#CBD5E1]'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
             </div>
-          )}
+            {/* Preview Beam Throw / Color Mixing Spread */}
+            <div
+              className="flex items-center gap-2"
+              title="Adjust preview beam throw width to match how much neighboring lights overlap and mix on your wall"
+            >
+              <label htmlFor="preview-beam-throw" className="text-xs text-[#94A3B8] whitespace-nowrap">
+                Throw
+              </label>
+              <input
+                id="preview-beam-throw"
+                type="range"
+                min={60}
+                max={220}
+                step={5}
+                value={beamThrow}
+                onChange={(e) => onUpdatePreviewSettings({ beamThrow: Number(e.target.value) })}
+                className="studio-slider w-20 sm:w-24"
+              />
+              <span className="font-mono tabular-nums text-xs text-[#CBD5E1] w-9 text-right">
+                {beamThrow}%
+              </span>
+            </div>
+
+            {/* Ambient backdrop toggle */}
+            <button
+              type="button"
+              onClick={() =>
+                onUpdatePreviewSettings({ ambient: ambient === 'night' ? 'dusk' : 'night' })
+              }
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md bg-[#0A0C10] border border-[#202634] hover:border-[#2E3648] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title="Toggle night or dusk architectural backdrop"
+            >
+              {ambient === 'night' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
+              <span>{ambient === 'night' ? 'Night' : 'Dusk'}</span>
+            </button>
+
+            {/* Compact / Tall Preview Size Toggle */}
+            <button
+              type="button"
+              onClick={() => onUpdatePreviewSettings({ isCompact: !isCompact })}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md bg-[#0A0C10] border border-[#202634] hover:border-[#2E3648] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              title={isCompact ? 'Expand preview height' : 'Compact preview height'}
+              aria-label={isCompact ? 'Expand preview height' : 'Compact preview height'}
+            >
+              {isCompact ? <Maximize2 className="w-3.5 h-3.5" /> : <Minimize2 className="w-3.5 h-3.5" />}
+              <span>{isCompact ? 'Expand' : 'Compact'}</span>
+            </button>
+          </div>
         </div>
-      </div>
+      )}
     </section>
   );
 };

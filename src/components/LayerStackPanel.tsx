@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   ArrowDown,
   ArrowUp,
@@ -15,6 +15,7 @@ import type { BlendMode, EffectLayer, EffectType } from '../types/lighting';
 interface LayerStackPanelProps {
   layers: EffectLayer[];
   selectedLayerId: string;
+  readOnly?: boolean;
   onSelectLayer: (id: string) => void;
   onAddLayer: (type: EffectType) => void;
   onToggleEnabled: (id: string) => void;
@@ -35,6 +36,7 @@ const BLEND_LABELS: Record<BlendMode, string> = {
 export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
   layers,
   selectedLayerId,
+  readOnly = false,
   onSelectLayer,
   onAddLayer,
   onToggleEnabled,
@@ -44,6 +46,10 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
   onDeleteLayer,
 }) => {
   const [addMenuOpen, setAddMenuOpen] = useState(false);
+
+  useEffect(() => {
+    if (readOnly) setAddMenuOpen(false);
+  }, [readOnly]);
 
   // Display top-most composited layer at the top of the UI list (reverse of render order)
   const displayLayers = [...layers].reverse();
@@ -60,8 +66,9 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
 
         <button
           type="button"
+          disabled={readOnly}
           onClick={() => setAddMenuOpen((v) => !v)}
-          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] disabled:opacity-40 disabled:pointer-events-none transition-colors whitespace-nowrap shrink-0 cursor-pointer"
         >
           <Plus className="w-3.5 h-3.5" />
           <span>Add Layer</span>
@@ -69,7 +76,7 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
       </div>
 
       {/* Add Layer Picker Drawer */}
-      {addMenuOpen && (
+      {addMenuOpen && !readOnly && (
         <div className="border-b border-[#202634] bg-[#0D1017] p-3">
           <div className="flex items-center justify-between mb-2">
             <span className="text-xs font-medium text-[#94A3B8]">Choose effect to stack on top</span>
@@ -115,8 +122,9 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
             <p className="text-sm text-[#94A3B8] mb-3">No active effect layers.</p>
             <button
               type="button"
+              disabled={readOnly}
               onClick={() => onAddLayer('twinkle')}
-              className="px-3.5 py-2 text-xs font-medium rounded-md bg-amber-500 text-[#0A0C10] hover:bg-amber-400 transition-colors cursor-pointer"
+              className="px-3.5 py-2 text-xs font-medium rounded-md bg-amber-500 text-[#0A0C10] hover:bg-amber-400 disabled:opacity-40 disabled:pointer-events-none transition-colors cursor-pointer"
             >
               Add Random Twinkle
             </button>
@@ -165,7 +173,7 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
                         </span>
                         {isSelected && (
                           <span className="text-[11px] font-medium text-amber-400 shrink-0">
-                            Editing
+                            {readOnly ? 'Viewing' : 'Editing'}
                           </span>
                         )}
                       </div>
@@ -186,9 +194,10 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
                   >
                     <button
                       type="button"
+                      disabled={readOnly}
                       onClick={() => onToggleSolo(layer.id)}
                       title="Solo this layer"
-                      className={`w-6 h-6 text-[11px] font-mono font-semibold rounded flex items-center justify-center transition-colors cursor-pointer ${
+                      className={`w-6 h-6 text-[11px] font-mono font-semibold rounded flex items-center justify-center transition-colors disabled:opacity-35 disabled:pointer-events-none cursor-pointer ${
                         layer.solo
                           ? 'bg-amber-500 text-[#0A0C10]'
                           : 'text-[#64748B] hover:text-[#E2E8F0] hover:bg-[#232A3C]'
@@ -199,9 +208,10 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
 
                     <button
                       type="button"
+                      disabled={readOnly}
                       onClick={() => onToggleEnabled(layer.id)}
                       title={layer.enabled ? 'Hide layer' : 'Show layer'}
-                      className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] transition-colors cursor-pointer"
+                      className="w-6 h-6 rounded flex items-center justify-center text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] disabled:opacity-35 disabled:pointer-events-none transition-colors cursor-pointer"
                     >
                       {layer.enabled ? <Eye className="w-3.5 h-3.5" /> : <EyeOff className="w-3.5 h-3.5" />}
                     </button>
@@ -211,14 +221,18 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
                 {/* Secondary Row: Reorder / Duplicate / Delete (shown cleanly on selected or hover) */}
                 <div
                   className={`flex items-center justify-between mt-2.5 pt-2 border-t border-[#222836]/70 ${
-                    isSelected ? 'opacity-100' : 'opacity-70 group-hover:opacity-100'
+                    readOnly
+                      ? 'opacity-40'
+                      : isSelected
+                        ? 'opacity-100'
+                        : 'opacity-70 group-hover:opacity-100'
                   }`}
                   onClick={(e) => e.stopPropagation()}
                 >
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
-                      disabled={!canMoveUp}
+                      disabled={readOnly || !canMoveUp}
                       onClick={() => onMoveLayer(layer.id, 'up')}
                       title="Move layer higher in stack"
                       className="p-1 rounded text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
@@ -227,7 +241,7 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
                     </button>
                     <button
                       type="button"
-                      disabled={!canMoveDown}
+                      disabled={readOnly || !canMoveDown}
                       onClick={() => onMoveLayer(layer.id, 'down')}
                       title="Move layer lower in stack"
                       className="p-1 rounded text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
@@ -239,16 +253,17 @@ export const LayerStackPanel: React.FC<LayerStackPanelProps> = ({
                   <div className="flex items-center gap-1">
                     <button
                       type="button"
+                      disabled={readOnly}
                       onClick={() => onDuplicateLayer(layer.id)}
                       title="Duplicate layer"
-                      className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] transition-colors cursor-pointer"
+                      className="inline-flex items-center gap-1 px-1.5 py-1 text-[11px] rounded text-[#94A3B8] hover:text-[#F8FAFC] hover:bg-[#232A3C] disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"
                     >
                       <Copy className="w-3 h-3" />
                       <span>Duplicate</span>
                     </button>
                     <button
                       type="button"
-                      disabled={layers.length <= 1}
+                      disabled={readOnly || layers.length <= 1}
                       onClick={() => onDeleteLayer(layer.id)}
                       title="Delete layer"
                       className="p-1 rounded text-[#94A3B8] hover:text-rose-400 hover:bg-rose-500/10 disabled:opacity-30 disabled:pointer-events-none transition-colors cursor-pointer"

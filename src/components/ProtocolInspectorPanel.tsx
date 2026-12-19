@@ -175,7 +175,7 @@ export const ProtocolInspectorPanel: React.FC<ProtocolInspectorPanelProps> = ({
           </div>
           {packetLog.length === 0 ? (
             <div className="p-5 text-xs text-[#64748B]">
-              No outbound LAN commands sent yet. Use LAN Output or click Stream to LAN to transmit packets.
+              No outbound LAN commands sent yet. Use Settings → Manage Light Strips or click Stream to LAN to transmit packets.
             </div>
           ) : (
             <div className="divide-y divide-[#1A1F2B] max-h-56 overflow-y-auto font-mono text-[11px]">

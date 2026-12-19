@@ -17,6 +17,7 @@ interface LayerInspectorProps {
   layer: EffectLayer | undefined;
   ledCount: number;
   layers?: EffectLayer[];
+  readOnly?: boolean;
   onSelectLayer?: (id: string) => void;
   onUpdateLayer: (id: string, patch: Partial<EffectLayer>) => void;
   onUpdateParam: <K extends keyof EffectParams>(id: string, key: K, value: EffectParams[K]) => void;
@@ -40,6 +41,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
   layer,
   ledCount,
   layers,
+  readOnly = false,
   onSelectLayer,
   onUpdateLayer,
   onUpdateParam,
@@ -60,6 +62,12 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
     setTargetColorKey('colorA');
     setOpenColorPicker(null);
   }, [layer?.id, layer?.type]);
+
+  useEffect(() => {
+    if (readOnly) {
+      setOpenColorPicker(null);
+    }
+  }, [readOnly]);
 
   if (!layer) {
     return (
@@ -82,7 +90,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
       {displayLayers.length > 1 && onSelectLayer && (
         <div className="lg:hidden flex items-center gap-1.5 px-3.5 py-2.5 bg-[#0D1017] border-b border-[#1D222E] overflow-x-auto">
           <span className="text-[11px] font-medium text-[#64748B] shrink-0 mr-1">
-            Editing Layer:
+            {readOnly ? 'Viewing Layer:' : 'Editing Layer:'}
           </span>
           {displayLayers.map((item) => {
             const isSelected = item.id === layer.id;
@@ -111,6 +119,11 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
         </div>
       )}
 
+      <fieldset
+        disabled={readOnly}
+        aria-disabled={readOnly}
+        className={readOnly ? 'min-w-0 opacity-60 pointer-events-none select-none' : 'min-w-0'}
+      >
       {/* Top Row: Layer Name, Effect Selector, Reset */}
       <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-[#1D222E]">
         <div className="flex flex-wrap items-center gap-3 flex-1 min-w-0">
@@ -473,6 +486,7 @@ export const LayerInspector: React.FC<LayerInspectorProps> = ({
           )}
         </div>
       </div>
+      </fieldset>
     </section>
   );
 };

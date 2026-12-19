@@ -73,7 +73,8 @@ function distToSegment(px, py, x1, y1, x2, y2) {
   return Math.hypot(px - cx, py - cy);
 }
 
-function renderEaveStudioIcon(size) {
+function renderEaveStudioIcon(size, options = {}) {
+  const { fullBleed = false, contentScale = 1 } = options;
   const buf = Buffer.alloc(size * size * 4);
 
   // Roofline gable peak + left/right eaves (normalized 0..1)
@@ -100,7 +101,7 @@ function renderEaveStudioIcon(size) {
     pucks.push({ x, y });
   }
 
-  // Rounded-square tile mask (macOS / Windows friendly icon silhouette)
+  // Rounded-square tile mask (for desktop / non-maskable icons)
   const cornerRadius = 0.215;
   const halfInner = 0.5 - cornerRadius - 0.03;
 
@@ -109,13 +110,16 @@ function renderEaveStudioIcon(size) {
     for (let px = 0; px < size; px++) {
       const nx = (px + 0.5) / size;
 
-      // Signed distance to rounded square
-      const qx = Math.abs(nx - 0.5) - halfInner;
-      const qy = Math.abs(ny - 0.5) - halfInner;
-      const outside = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
-      const inside = Math.min(Math.max(qx, qy), 0);
-      const sd = outside + inside - cornerRadius;
-      const tileAlpha = 1 - smoothstep(-0.004, 0.004, sd);
+      let sd = -1;
+      let tileAlpha = 1;
+      if (!fullBleed) {
+        const qx = Math.abs(nx - 0.5) - halfInner;
+        const qy = Math.abs(ny - 0.5) - halfInner;
+        const outside = Math.hypot(Math.max(qx, 0), Math.max(qy, 0));
+        const inside = Math.min(Math.max(qx, qy), 0);
+        sd = outside + inside - cornerRadius;
+        tileAlpha = 1 - smoothstep(-0.004, 0.004, sd);
+      }
 
       const idx = (py * size + px) * 4;
       if (tileAlpha <= 0.001) {
@@ -126,22 +130,26 @@ function renderEaveStudioIcon(size) {
         continue;
       }
 
-      // Base obsidian sky gradient
+      // Artwork-space coordinates (scaled inward for maskable safe-zone margin)
+      const ax = (nx - 0.5) / contentScale + 0.5;
+      const ay = (ny - 0.5) / contentScale + 0.5;
+
+      // Base obsidian sky gradient (full bleed across entire canvas)
       let r = 10 + (1 - ny) * 9;
       let g = 13 + (1 - ny) * 11;
       let b = 19 + (1 - ny) * 16;
 
       // Subtle architectural facade below the roofline
       const roofY =
-        nx <= peak.x
-          ? leftEave.y + ((peak.y - leftEave.y) * clamp((nx - leftEave.x) / (peak.x - leftEave.x), 0, 1))
-          : peak.y + ((rightEave.y - peak.y) * clamp((nx - peak.x) / (rightEave.x - peak.x), 0, 1));
+        ax <= peak.x
+          ? leftEave.y + ((peak.y - leftEave.y) * clamp((ax - leftEave.x) / (peak.x - leftEave.x), 0, 1))
+          : peak.y + ((rightEave.y - peak.y) * clamp((ax - peak.x) / (rightEave.x - peak.x), 0, 1));
 
-      const insideWalls = nx >= 0.19 && nx <= 0.81 && ny >= roofY + 0.01 && ny <= 0.84;
+      const insideWalls = ax >= 0.19 && ax <= 0.81 && ay >= roofY + 0.01 && ay <= 0.84;
       if (insideWalls) {
-        r = 18 + (1 - ny) * 6;
-        g = 22 + (1 - ny) * 8;
-        b = 32 + (1 - ny) * 10;
+        r = 18 + (1 - clamp(ay, 0, 1)) * 6;
+        g = 22 + (1 - clamp(ay, 0, 1)) * 8;
+        b = 32 + (1 - clamp(ay, 0, 1)) * 10;
       }
 
       // Additive warm amber downward wedges + emitter halos
@@ -151,8 +159,8 @@ function renderEaveStudioIcon(size) {
 
       for (let i = 0; i < pucks.length; i++) {
         const p = pucks[i];
-        const dx = nx - p.x;
-        const dy = ny - p.y;
+        const dx = ax - p.x;
+        const dy = ay - p.y;
 
         // Downward architectural wedge on wall below each puck
         if (dy > 0 && dy < 0.34 && insideWalls) {
@@ -189,8 +197,8 @@ function renderEaveStudioIcon(size) {
       b = clamp(b + addB, 0, 255);
 
       // Crisp architectural roofline fascia stroke
-      const dLeft = distToSegment(nx, ny, leftEave.x - 0.02, leftEave.y + 0.015, peak.x, peak.y - 0.012);
-      const dRight = distToSegment(nx, ny, peak.x, peak.y - 0.012, rightEave.x + 0.02, rightEave.y + 0.015);
+      const dLeft = distToSegment(ax, ay, leftEave.x - 0.02, leftEave.y + 0.015, peak.x, peak.y - 0.012);
+      const dRight = distToSegment(ax, ay, peak.x, peak.y - 0.012, rightEave.x + 0.02, rightEave.y + 0.015);
       const dRoof = Math.min(dLeft, dRight);
       if (dRoof < 0.016) {
         const strokeMix = 1 - smoothstep(0.010, 0.016, dRoof);
@@ -199,8 +207,8 @@ function renderEaveStudioIcon(size) {
         b = b * (1 - strokeMix) + 245 * strokeMix;
       }
 
-      // Subtle dark slate inner rim around rounded tile
-      if (sd > -0.014 && sd < 0.002) {
+      // Subtle dark slate inner rim around rounded tile (non-full-bleed only)
+      if (!fullBleed && sd > -0.014 && sd < 0.002) {
         const borderMix = 0.45 * (1 - Math.abs(sd + 0.006) / 0.008);
         if (borderMix > 0) {
           r = r * (1 - borderMix) + 64 * borderMix;
@@ -219,21 +227,54 @@ function renderEaveStudioIcon(size) {
   return buf;
 }
 
+const forceRegenerate = process.argv.includes('--force');
+
 const TARGETS = [
   ...(fs.existsSync(path.resolve(process.cwd(), 'src-tauri'))
-    ? [{ filePath: ICON_PATH, size: SIZE }]
+    ? [{ filePath: ICON_PATH, size: SIZE, fullBleed: false, contentScale: 1 }]
     : []),
-  { filePath: path.resolve(process.cwd(), 'public', 'apple-touch-icon.png'), size: 180 },
-  { filePath: path.resolve(process.cwd(), 'public', 'favicon-32x32.png'), size: 32 },
+  {
+    filePath: path.resolve(process.cwd(), 'public', 'apple-touch-icon.png'),
+    size: 180,
+    fullBleed: true,
+    contentScale: 0.86,
+  },
+  {
+    filePath: path.resolve(process.cwd(), 'public', 'favicon-32x32.png'),
+    size: 32,
+    fullBleed: false,
+    contentScale: 1,
+  },
+  {
+    filePath: path.resolve(process.cwd(), 'public', 'pwa-192x192.png'),
+    size: 192,
+    fullBleed: false,
+    contentScale: 1,
+  },
+  {
+    filePath: path.resolve(process.cwd(), 'public', 'pwa-512x512.png'),
+    size: 512,
+    fullBleed: false,
+    contentScale: 1,
+  },
+  {
+    filePath: path.resolve(process.cwd(), 'public', 'pwa-maskable-512x512.png'),
+    size: 512,
+    fullBleed: true,
+    contentScale: 0.74,
+  },
 ];
 
 for (const target of TARGETS) {
-  if (fs.existsSync(target.filePath) && fs.statSync(target.filePath).size > 100) {
+  if (!forceRegenerate && fs.existsSync(target.filePath) && fs.statSync(target.filePath).size > 100) {
     console.log(`[ensure-app-icon] Using existing ${target.filePath}`);
     continue;
   }
   fs.mkdirSync(path.dirname(target.filePath), { recursive: true });
-  const rgba = renderEaveStudioIcon(target.size);
+  const rgba = renderEaveStudioIcon(target.size, {
+    fullBleed: target.fullBleed,
+    contentScale: target.contentScale,
+  });
   const png = encodePngRgba(target.size, target.size, rgba);
   fs.writeFileSync(target.filePath, png);
   console.log(
