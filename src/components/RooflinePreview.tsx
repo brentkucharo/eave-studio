@@ -1,12 +1,20 @@
 import React, { useEffect, useRef, useState } from 'react';
-import { Maximize2, Minimize2, Moon, Pin, PinOff, Settings, Sun } from 'lucide-react';
-import type { RGB, StripPreviewSettings } from '../types/lighting';
+import { Maximize2, Minimize2, Pin, PinOff, Play, Settings, Square } from 'lucide-react';
+import {
+  computeSolarSkyFromAnchors,
+  formatClockTime,
+  getSolarSkyAnchors,
+  type SolarSkyAnchors,
+  type SolarSkyState,
+} from '../engine/solarCalc';
+import type { PreviewSkyMode, RGB, SolarLocation, StripPreviewSettings } from '../types/lighting';
 
 interface RooflinePreviewProps {
   colorsRef: React.MutableRefObject<RGB[]>;
   ledCount: number;
   previewSettings: StripPreviewSettings;
   onUpdatePreviewSettings: (patch: Partial<StripPreviewSettings>) => void;
+  location: SolarLocation;
   kitLabel?: string;
   activeLayerCount?: number;
   isStreaming?: boolean;
@@ -158,53 +166,264 @@ function traceHouseWallPath(ctx: CanvasRenderingContext2D, w: number, h: number)
   ctx.closePath();
 }
 
+type RgbTuple = [number, number, number];
+
+function clamp01(v: number): number {
+  return Math.max(0, Math.min(1, v));
+}
+
+function lerpNum(a: number, b: number, t: number): number {
+  return a + (b - a) * clamp01(t);
+}
+
+function lerpRgb(a: RgbTuple, b: RgbTuple, t: number): RgbTuple {
+  const k = clamp01(t);
+  return [
+    Math.round(a[0] + (b[0] - a[0]) * k),
+    Math.round(a[1] + (b[1] - a[1]) * k),
+    Math.round(a[2] + (b[2] - a[2]) * k),
+  ];
+}
+
+function lerpRgb3(night: RgbTuple, twilight: RgbTuple, day: RgbTuple, daylight: number): RgbTuple {
+  const d = clamp01(daylight);
+  return d <= 0.5 ? lerpRgb(night, twilight, d * 2) : lerpRgb(twilight, day, (d - 0.5) * 2);
+}
+
+function rgbCss(c: RgbTuple, alpha = 1): string {
+  return alpha >= 1
+    ? `rgb(${c[0]}, ${c[1]}, ${c[2]})`
+    : `rgba(${c[0]}, ${c[1]}, ${c[2]}, ${alpha.toFixed(3)})`;
+}
+
+function resolveManualSkyState(skyMode: Exclude<PreviewSkyMode, 'auto'>): SolarSkyState {
+  if (skyMode === 'day') {
+    return {
+      daylight: 1,
+      twilightGlow: 0,
+      twilightSide: 'left',
+      celestialBody: 'sun',
+      celestialProgress: 0.5,
+      phase: 'day',
+      sunriseMs: null,
+      sunsetMs: null,
+    };
+  }
+  if (skyMode === 'dusk') {
+    return {
+      daylight: 0.44,
+      twilightGlow: 0.94,
+      twilightSide: 'right',
+      celestialBody: 'sun',
+      celestialProgress: 0.91,
+      phase: 'sunset',
+      sunriseMs: null,
+      sunsetMs: null,
+    };
+  }
+  return {
+    daylight: 0,
+    twilightGlow: 0,
+    twilightSide: 'right',
+    celestialBody: 'moon',
+    celestialProgress: 0.5,
+    phase: 'night',
+    sunriseMs: null,
+    sunsetMs: null,
+  };
+}
+
+function drawSkyAndCelestialBody(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  skyBottomY: number,
+  skyState: SolarSkyState,
+  nowPerfMs: number,
+  showCelestialBody: boolean
+) {
+  const { daylight, twilightGlow, twilightSide, celestialBody, celestialProgress } = skyState;
+
+  // Sky vertical gradient smoothly transitioning Night -> Sunrise/Sunset -> Day
+  const topColor = lerpRgb3([4, 6, 12], [20, 29, 56], [28, 86, 152], daylight);
+  const midColor = lerpRgb3(
+    [10, 15, 27],
+    twilightSide === 'left' ? [68, 56, 88] : [64, 48, 84],
+    [70, 134, 196],
+    daylight
+  );
+  const horizonColor = lerpRgb3(
+    [16, 24, 40],
+    twilightSide === 'left' ? [214, 134, 82] : [206, 102, 66],
+    [138, 188, 226],
+    daylight
+  );
+
+  const sky = ctx.createLinearGradient(0, 0, 0, skyBottomY);
+  sky.addColorStop(0, rgbCss(topColor));
+  sky.addColorStop(0.56, rgbCss(midColor));
+  sky.addColorStop(1, rgbCss(horizonColor));
+  ctx.fillStyle = sky;
+  ctx.fillRect(0, 0, w, skyBottomY);
+
+  // Directional sunrise (left) / sunset (right) atmospheric horizon bloom
+  if (twilightGlow > 0.02) {
+    const glowX = twilightSide === 'left' ? w * 0.14 : w * 0.86;
+    const glowY = skyBottomY * 0.84;
+    const glowR = Math.max(w * 0.52, skyBottomY * 1.1);
+    const bloom = ctx.createRadialGradient(glowX, glowY, 2, glowX, glowY, glowR);
+    const coreRgb: RgbTuple = twilightSide === 'left' ? [255, 182, 112] : [255, 128, 76];
+    const outerRgb: RgbTuple = twilightSide === 'left' ? [232, 132, 108] : [188, 78, 116];
+    bloom.addColorStop(0, rgbCss(coreRgb, 0.42 * twilightGlow));
+    bloom.addColorStop(0.42, rgbCss(outerRgb, 0.2 * twilightGlow));
+    bloom.addColorStop(1, rgbCss(outerRgb, 0));
+    ctx.fillStyle = bloom;
+    ctx.fillRect(0, 0, w, skyBottomY);
+  }
+
+  // Twinkling night stars (fade out naturally through dawn, fade in through dusk)
+  const starVisibility = clamp01(1 - daylight * 2.1);
+  if (starVisibility > 0.01) {
+    const tSec = nowPerfMs * 0.001;
+    for (let s = 0; s < 42; s++) {
+      const sx = ((s * 197.3) % 1) * w;
+      const sy = ((s * 89.7) % 1) * (skyBottomY * 0.56);
+      const sr = s % 6 === 0 ? 1.35 : s % 3 === 0 ? 0.95 : 0.65;
+      const twinkle = 0.65 + 0.35 * Math.sin(tSec * (0.9 + (s % 5) * 0.32) + s * 2.1);
+      const alpha = starVisibility * (0.18 + (s % 4) * 0.08) * twinkle;
+      ctx.fillStyle = `rgba(226, 236, 250, ${alpha.toFixed(3)})`;
+      ctx.beginPath();
+      ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // Animated Sun or Moon moving smoothly left -> right across the sky
+  if (showCelestialBody) {
+    const p = clamp01(celestialProgress);
+    const arcLeftX = w * 0.06;
+    const arcRightX = w * 0.94;
+    const cx = arcLeftX + (arcRightX - arcLeftX) * p;
+    const horizonY = h * 0.46;
+    const peakY = Math.max(18, h * 0.11);
+    const arcLift = Math.sin(Math.PI * p);
+    const cy = horizonY - (horizonY - peakY) * Math.pow(arcLift, 0.78);
+    const edgeFade = Math.min(1, p / 0.035, (1 - p) / 0.035);
+    const bodyRadius = Math.max(7.5, Math.min(15, h * 0.048));
+
+    if (edgeFade > 0.01) {
+      ctx.save();
+      ctx.globalAlpha = edgeFade;
+
+      if (celestialBody === 'sun') {
+        // Warm horizon reddening when sun is low near sunrise/sunset
+        const lowFactor = 1 - Math.pow(arcLift, 0.65);
+        const haloRadius = bodyRadius * (4.4 + lowFactor * 1.4);
+        const outerHalo = ctx.createRadialGradient(cx, cy, bodyRadius * 0.4, cx, cy, haloRadius);
+        const haloCore = lerpRgb([255, 245, 200], [255, 168, 92], lowFactor);
+        const haloMid = lerpRgb([255, 224, 148], [244, 114, 68], lowFactor);
+        outerHalo.addColorStop(0, rgbCss(haloCore, 0.58));
+        outerHalo.addColorStop(0.35, rgbCss(haloMid, 0.24));
+        outerHalo.addColorStop(1, rgbCss(haloMid, 0));
+        ctx.fillStyle = outerHalo;
+        ctx.beginPath();
+        ctx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Crisp luminous sun disc
+        const discGrad = ctx.createRadialGradient(
+          cx - bodyRadius * 0.2,
+          cy - bodyRadius * 0.2,
+          bodyRadius * 0.1,
+          cx,
+          cy,
+          bodyRadius
+        );
+        const discInner = lerpRgb([255, 253, 236], [255, 224, 168], lowFactor);
+        const discOuter = lerpRgb([253, 224, 128], [250, 142, 72], lowFactor);
+        discGrad.addColorStop(0, rgbCss(discInner));
+        discGrad.addColorStop(0.78, rgbCss(discOuter));
+        discGrad.addColorStop(1, rgbCss(discOuter, 0.92));
+        ctx.fillStyle = discGrad;
+        ctx.beginPath();
+        ctx.arc(cx, cy, bodyRadius, 0, Math.PI * 2);
+        ctx.fill();
+      } else {
+        // Soft lunar atmospheric glow
+        const haloRadius = bodyRadius * 3.8;
+        const lunarHalo = ctx.createRadialGradient(cx, cy, bodyRadius * 0.5, cx, cy, haloRadius);
+        lunarHalo.addColorStop(0, 'rgba(204, 220, 246, 0.30)');
+        lunarHalo.addColorStop(0.42, 'rgba(148, 178, 224, 0.11)');
+        lunarHalo.addColorStop(1, 'rgba(148, 178, 224, 0)');
+        ctx.fillStyle = lunarHalo;
+        ctx.beginPath();
+        ctx.arc(cx, cy, haloRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        // Clean silver moon disc with subtle surface maria shading
+        ctx.save();
+        ctx.beginPath();
+        ctx.arc(cx, cy, bodyRadius * 0.92, 0, Math.PI * 2);
+        ctx.clip();
+
+        const moonGrad = ctx.createRadialGradient(
+          cx - bodyRadius * 0.28,
+          cy - bodyRadius * 0.28,
+          bodyRadius * 0.12,
+          cx,
+          cy,
+          bodyRadius
+        );
+        moonGrad.addColorStop(0, '#F4F7FC');
+        moonGrad.addColorStop(0.7, '#D4DFEE');
+        moonGrad.addColorStop(1, '#AAB9D0');
+        ctx.fillStyle = moonGrad;
+        ctx.fillRect(cx - bodyRadius, cy - bodyRadius, bodyRadius * 2, bodyRadius * 2);
+
+        // Delicate architectural craters
+        ctx.fillStyle = 'rgba(110, 128, 158, 0.22)';
+        ctx.beginPath();
+        ctx.arc(cx - bodyRadius * 0.24, cy - bodyRadius * 0.1, bodyRadius * 0.25, 0, Math.PI * 2);
+        ctx.arc(cx + bodyRadius * 0.26, cy + bodyRadius * 0.18, bodyRadius * 0.2, 0, Math.PI * 2);
+        ctx.arc(cx + bodyRadius * 0.08, cy - bodyRadius * 0.34, bodyRadius * 0.14, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.restore();
+      }
+
+      ctx.restore();
+    }
+  }
+}
+
 function drawHouseBackdrop(
   ctx: CanvasRenderingContext2D,
   w: number,
   h: number,
-  ambient: 'night' | 'dusk'
+  skyState: SolarSkyState,
+  nowPerfMs: number
 ) {
   const padX = w * 0.08;
   const usableW = w - padX * 2;
   const baseLineY = h * 0.54;
   const groundY = h * 0.87;
+  const { daylight, twilightGlow } = skyState;
 
-  // Sky gradient
-  const sky = ctx.createLinearGradient(0, 0, 0, groundY);
-  if (ambient === 'night') {
-    sky.addColorStop(0, '#05070B');
-    sky.addColorStop(0.6, '#0A0F1A');
-    sky.addColorStop(1, '#0F1624');
-  } else {
-    sky.addColorStop(0, '#0D1321');
-    sky.addColorStop(0.55, '#192238');
-    sky.addColorStop(1, '#2B2D42');
-  }
-  ctx.fillStyle = sky;
-  ctx.fillRect(0, 0, w, h);
+  // Sky, stars, horizon sunrise/sunset bloom, and moving sun/moon behind the house
+  drawSkyAndCelestialBody(ctx, w, h, groundY, skyState, nowPerfMs, true);
 
-  // Subtle static background stars in upper sky
-  ctx.fillStyle = ambient === 'night' ? 'rgba(226, 232, 240, 0.28)' : 'rgba(226, 232, 240, 0.14)';
-  for (let s = 0; s < 36; s++) {
-    const sx = ((s * 197.3) % 1) * w;
-    const sy = ((s * 89.7) % 1) * (h * 0.36);
-    const sr = s % 5 === 0 ? 1.2 : 0.75;
-    ctx.beginPath();
-    ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-    ctx.fill();
-  }
-
-  // Ground plane / lawn
+  // Ground plane / lawn smoothly transitioning from dark night to twilight to daylight
+  const groundTop = lerpRgb3([8, 11, 16], [19, 25, 34], [38, 56, 44], daylight);
+  const groundBot = lerpRgb3([5, 7, 10], [11, 14, 20], [26, 40, 31], daylight);
   const groundGrad = ctx.createLinearGradient(0, groundY, 0, h);
-  groundGrad.addColorStop(0, ambient === 'night' ? '#080B10' : '#111622');
-  groundGrad.addColorStop(1, '#05070A');
+  groundGrad.addColorStop(0, rgbCss(groundTop));
+  groundGrad.addColorStop(1, rgbCss(groundBot));
   ctx.fillStyle = groundGrad;
   ctx.fillRect(0, groundY, w, h - groundY);
 
-  // House facade polygon (filled matte architectural siding)
-  const wallFill = ambient === 'night' ? '#121620' : '#1D2434';
-  const wallShade = ambient === 'night' ? '#0E121B' : '#171D2B';
-  const roofFill = ambient === 'night' ? '#090C12' : '#121722';
+  // House facade polygons (smoothly lit architectural siding)
+  const wallFill = rgbCss(lerpRgb3([18, 22, 32], [38, 41, 58], [76, 89, 109], daylight));
+  const wallShade = rgbCss(lerpRgb3([14, 18, 27], [30, 33, 48], [62, 74, 92], daylight));
+  const roofFill = rgbCss(lerpRgb3([9, 12, 18], [20, 23, 35], [36, 44, 57], daylight));
 
   // Main upper center gable wall
   ctx.beginPath();
@@ -239,8 +458,22 @@ function drawHouseBackdrop(
   ctx.fillStyle = wallShade;
   ctx.fill();
 
+  // Subtle warm sunrise/sunset rim bounce across siding during twilight
+  if (twilightGlow > 0.05) {
+    ctx.save();
+    traceHouseWallPath(ctx, w, h);
+    ctx.clip();
+    const tint =
+      skyState.twilightSide === 'left'
+        ? `rgba(246, 168, 102, ${(0.08 * twilightGlow).toFixed(3)})`
+        : `rgba(232, 118, 86, ${(0.09 * twilightGlow).toFixed(3)})`;
+    ctx.fillStyle = tint;
+    ctx.fillRect(padX, h * 0.18, usableW, groundY - h * 0.18);
+    ctx.restore();
+  }
+
   // Subtle horizontal siding lines for architectural depth
-  ctx.strokeStyle = ambient === 'night' ? 'rgba(255, 255, 255, 0.025)' : 'rgba(255, 255, 255, 0.04)';
+  ctx.strokeStyle = `rgba(255, 255, 255, ${lerpNum(0.025, 0.065, daylight).toFixed(3)})`;
   ctx.lineWidth = 1;
   for (let y = h * 0.25; y < groundY; y += 9) {
     ctx.beginPath();
@@ -250,7 +483,7 @@ function drawHouseBackdrop(
   }
 
   // Architectural trim & roof overhang fascia
-  ctx.strokeStyle = ambient === 'night' ? '#1E2534' : '#2C364B';
+  ctx.strokeStyle = rgbCss(lerpRgb3([30, 37, 52], [56, 62, 82], [116, 130, 152], daylight));
   ctx.lineWidth = 4;
   ctx.lineCap = 'round';
   ctx.lineJoin = 'round';
@@ -264,7 +497,7 @@ function drawHouseBackdrop(
   ctx.lineTo(padX + usableW * 1.0 + 6, baseLineY + h * 0.04);
   ctx.stroke();
 
-  // Roof cap dark silhouette slightly above eaves
+  // Roof cap silhouette slightly above eaves
   ctx.fillStyle = roofFill;
   ctx.beginPath();
   ctx.moveTo(padX - 8, baseLineY + h * 0.03);
@@ -282,13 +515,13 @@ function drawHouseBackdrop(
   ctx.closePath();
   ctx.fill();
 
-  // Architectural details: Garage door, entry door, subtle recessed dark windows
+  // Architectural details: Garage door, entry door, windows
   const garageX = padX + usableW * 0.04;
   const garageW = usableW * 0.21;
   const garageH = (groundY - (baseLineY + h * 0.04)) * 0.72;
-  ctx.fillStyle = '#0B0E14';
+  ctx.fillStyle = rgbCss(lerpRgb3([11, 14, 20], [24, 28, 40], [52, 62, 78], daylight));
   ctx.fillRect(garageX, groundY - garageH, garageW, garageH);
-  ctx.strokeStyle = 'rgba(255,255,255,0.05)';
+  ctx.strokeStyle = `rgba(255,255,255,${lerpNum(0.05, 0.12, daylight).toFixed(3)})`;
   ctx.lineWidth = 1;
   for (let r = 1; r <= 3; r++) {
     const gy = groundY - garageH + (garageH / 4) * r;
@@ -298,11 +531,18 @@ function drawHouseBackdrop(
     ctx.stroke();
   }
 
-  // Subtle dimly lit architectural windows
+  // Windows: warm interior glow at night/dusk, subtle sky reflection during daytime
+  const windowFrame = rgbCss(lerpRgb3([30, 37, 52], [48, 56, 74], [96, 110, 130], daylight));
   const drawWindow = (wx: number, wy: number, ww: number, wh: number, warmGlow: number) => {
-    ctx.fillStyle = `rgba(245, 190, 110, ${warmGlow})`;
+    const nightWeight = clamp01(1 - daylight * 1.35);
+    const dayWeight = clamp01((daylight - 0.25) / 0.75);
+    ctx.fillStyle = rgbCss(lerpRgb([10, 14, 22], [116, 152, 186], dayWeight * 0.6));
     ctx.fillRect(wx, wy, ww, wh);
-    ctx.strokeStyle = '#1E2534';
+    if (nightWeight > 0.02) {
+      ctx.fillStyle = `rgba(245, 190, 110, ${(warmGlow * nightWeight).toFixed(3)})`;
+      ctx.fillRect(wx, wy, ww, wh);
+    }
+    ctx.strokeStyle = windowFrame;
     ctx.lineWidth = 1.5;
     ctx.strokeRect(wx, wy, ww, wh);
     ctx.beginPath();
@@ -314,17 +554,17 @@ function drawHouseBackdrop(
   };
 
   // Upper gable window
-  drawWindow(padX + usableW * 0.515, h * 0.37, usableW * 0.09, h * 0.14, 0.12);
+  drawWindow(padX + usableW * 0.515, h * 0.37, usableW * 0.09, h * 0.14, 0.16);
   // Lower central front door & flanking windows
-  ctx.fillStyle = '#0D1018';
+  ctx.fillStyle = rgbCss(lerpRgb3([13, 16, 24], [26, 29, 40], [46, 52, 66], daylight));
   ctx.fillRect(padX + usableW * 0.535, groundY - h * 0.20, usableW * 0.055, h * 0.20);
-  drawWindow(padX + usableW * 0.41, groundY - h * 0.18, usableW * 0.08, h * 0.11, 0.14);
-  drawWindow(padX + usableW * 0.635, groundY - h * 0.18, usableW * 0.08, h * 0.11, 0.08);
+  drawWindow(padX + usableW * 0.41, groundY - h * 0.18, usableW * 0.08, h * 0.11, 0.18);
+  drawWindow(padX + usableW * 0.635, groundY - h * 0.18, usableW * 0.08, h * 0.11, 0.12);
   // Right wing window
-  drawWindow(padX + usableW * 0.835, groundY - h * 0.18, usableW * 0.10, h * 0.11, 0.11);
+  drawWindow(padX + usableW * 0.835, groundY - h * 0.18, usableW * 0.10, h * 0.11, 0.15);
 
   // Crisp ground horizon divider
-  ctx.strokeStyle = 'rgba(255,255,255,0.06)';
+  ctx.strokeStyle = `rgba(255,255,255,${lerpNum(0.06, 0.14, daylight).toFixed(3)})`;
   ctx.lineWidth = 1;
   ctx.beginPath();
   ctx.moveTo(0, groundY);
@@ -337,13 +577,21 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
   ledCount,
   previewSettings,
   onUpdatePreviewSettings,
+  location,
   kitLabel,
 }) => {
-  const { mode: previewMode, beamThrow, ambient, isCompact, isPinned } = previewSettings;
+  const { mode: previewMode, beamThrow, isCompact, isPinned } = previewSettings;
+  const skyMode: PreviewSkyMode = previewSettings.skyMode || 'auto';
   const [showSettings, setShowSettings] = useState(false);
+  const [isSimulatingCycle, setIsSimulatingCycle] = useState(false);
+  const [simHudLabel, setSimHudLabel] = useState<string | null>(null);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const containerRef = useRef<HTMLDivElement | null>(null);
   const ledPointsRef = useRef<LedPoint[]>([]);
+  const solarAnchorsRef = useRef<SolarSkyAnchors | null>(null);
+  const simStartPerfRef = useRef<number>(0);
+  const simBaseMsRef = useRef<number>(0);
+  const lastSimHudUpdateRef = useRef<number>(0);
   const [hoveredLed, setHoveredLed] = useState<{
     index: number;
     rgb: RGB;
@@ -380,9 +628,65 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
 
       const colors = colorsRef.current;
       const throwScale = beamThrow / 100;
+      const nowPerfMs = performance.now();
+
+      // Resolve current solar sky state (live location sunrise/sunset, 24h demo cycle, or manual override)
+      let skyState: SolarSkyState;
+      if (skyMode === 'auto' || isSimulatingCycle) {
+        const realNow = new Date();
+        const realDateKey = `${realNow.getFullYear()}-${realNow.getMonth() + 1}-${realNow.getDate()}`;
+        let anchors = solarAnchorsRef.current;
+        if (
+          !anchors ||
+          anchors.dateKey !== realDateKey ||
+          anchors.latitude !== location.latitude ||
+          anchors.longitude !== location.longitude
+        ) {
+          anchors = getSolarSkyAnchors(realNow, location);
+          solarAnchorsRef.current = anchors;
+        }
+
+        let effectiveMs = realNow.getTime();
+        if (isSimulatingCycle) {
+          const cycleDurationMs = 18000; // Full 24h sunrise-to-sunrise cycle in 18 seconds
+          const elapsed = (nowPerfMs - simStartPerfRef.current) % cycleDurationMs;
+          const dayStartMs = new Date(
+            realNow.getFullYear(),
+            realNow.getMonth(),
+            realNow.getDate(),
+            0,
+            0,
+            0,
+            0
+          ).getTime();
+          const offsetFromMidnight =
+            ((simBaseMsRef.current - dayStartMs) + (elapsed / cycleDurationMs) * 86400000) % 86400000;
+          effectiveMs = dayStartMs + (offsetFromMidnight < 0 ? offsetFromMidnight + 86400000 : offsetFromMidnight);
+        }
+
+        skyState = computeSolarSkyFromAnchors(effectiveMs, anchors);
+
+        if (isSimulatingCycle && nowPerfMs - lastSimHudUpdateRef.current > 120) {
+          lastSimHudUpdateRef.current = nowPerfMs;
+          const phaseText =
+            skyState.phase === 'sunrise'
+              ? 'Sunrise'
+              : skyState.phase === 'sunset'
+                ? 'Sunset'
+                : skyState.phase === 'day'
+                  ? 'Day'
+                  : 'Night';
+          setSimHudLabel(`${formatClockTime(new Date(effectiveMs))} · ${phaseText}`);
+        }
+      } else {
+        skyState = resolveManualSkyState(skyMode);
+      }
+
+      // Gently temper wall-wash contrast in full daylight while keeping LEDs vivid & readable
+      const wallWashDayScale = lerpNum(1.0, 0.62, skyState.daylight);
 
       if (previewMode === 'house') {
-        drawHouseBackdrop(ctx, targetW, targetH, ambient);
+        drawHouseBackdrop(ctx, targetW, targetH, skyState, nowPerfMs);
         const points = computeHouseEavePoints(targetW, targetH, ledCount);
         ledPointsRef.current = points;
 
@@ -415,7 +719,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           const coneLen = pt.coneLength * (0.62 + 0.45 * intensity);
           const coneHalf = pt.coneHalfWidth * throwScale * (0.85 + 0.35 * intensity);
           const overlapFactor = Math.max(1, coneHalf / approxSpacing);
-          const alphaNorm = 1 / Math.pow(overlapFactor, 0.35);
+          const alphaNorm = (1 / Math.pow(overlapFactor, 0.35)) * wallWashDayScale;
 
           drawFeatheredWedge(
             ctx,
@@ -493,24 +797,25 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           }
         }
       } else if (previewMode === 'strip') {
-        // Linear Architectural Eave Strip view
-        ctx.fillStyle = ambient === 'night' ? '#080A0F' : '#111622';
-        ctx.fillRect(0, 0, targetW, targetH);
-
+        // Linear Architectural Eave Strip view with matching solar sky & wall lighting
         const padX = 36;
-        const barY = targetH * 0.24;
+        const barY = targetH * 0.26;
         const usableW = targetW - padX * 2;
-        const wallH = targetH * 0.66;
+        const wallH = targetH * 0.64;
+
+        drawSkyAndCelestialBody(ctx, targetW, targetH, targetH, skyState, nowPerfMs, false);
 
         // Backing architectural wall surface
+        const wallTop = lerpRgb3([18, 22, 32], [38, 41, 58], [76, 89, 109], skyState.daylight);
+        const wallBot = lerpRgb3([9, 12, 18], [22, 25, 36], [48, 58, 72], skyState.daylight);
         const wallGrad = ctx.createLinearGradient(0, barY, 0, barY + wallH);
-        wallGrad.addColorStop(0, ambient === 'night' ? '#121620' : '#1D2434');
-        wallGrad.addColorStop(1, '#090C12');
+        wallGrad.addColorStop(0, rgbCss(wallTop));
+        wallGrad.addColorStop(1, rgbCss(wallBot));
         ctx.fillStyle = wallGrad;
         ctx.fillRect(padX - 12, barY, usableW + 24, wallH);
 
         // Eave track rail
-        ctx.fillStyle = '#1E2534';
+        ctx.fillStyle = rgbCss(lerpRgb3([30, 37, 52], [52, 58, 78], [108, 122, 144], skyState.daylight));
         ctx.fillRect(padX - 12, barY - 6, usableW + 24, 6);
 
         const points: LedPoint[] = [];
@@ -596,7 +901,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
         }
       } else if (previewMode === 'ledstrip') {
         // Realistic Addressable RGBIC LED Strip view (diffused strip + SMD 5050 diodes + wall spill)
-        ctx.fillStyle = ambient === 'night' ? '#07090E' : '#101521';
+        ctx.fillStyle = rgbCss(lerpRgb3([7, 9, 14], [17, 21, 34], [28, 38, 54], skyState.daylight));
         ctx.fillRect(0, 0, targetW, targetH);
 
         const padX = 36;
@@ -843,7 +1148,30 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
 
     rafId = requestAnimationFrame(renderFrame);
     return () => cancelAnimationFrame(rafId);
-  }, [colorsRef, ledCount, previewMode, ambient, beamThrow]);
+  }, [colorsRef, ledCount, previewMode, skyMode, beamThrow, location.latitude, location.longitude, isSimulatingCycle]);
+
+  const toggleCycleSimulation = () => {
+    setIsSimulatingCycle((prev) => {
+      if (prev) {
+        setSimHudLabel(null);
+        return false;
+      }
+      const now = new Date();
+      const anchors = getSolarSkyAnchors(now, location);
+      solarAnchorsRef.current = anchors;
+      // Start just before today's sunrise so the user immediately sees sunrise -> day -> sunset -> night
+      simBaseMsRef.current =
+        anchors.todaySunriseMs !== null
+          ? anchors.todaySunriseMs - 45 * 60 * 1000
+          : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 6, 0, 0, 0).getTime();
+      simStartPerfRef.current = performance.now();
+      lastSimHudUpdateRef.current = 0;
+      if (skyMode !== 'auto') {
+        onUpdatePreviewSettings({ skyMode: 'auto' });
+      }
+      return true;
+    });
+  };
 
   const handlePointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
@@ -932,6 +1260,14 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
           </button>
         </div>
 
+        {/* Optional 24h Solar Cycle Simulation Clock (only visible while testing 24h cycle) */}
+        {isSimulatingCycle && simHudLabel && (
+          <div className="pointer-events-none absolute top-2.5 left-3 z-10 inline-flex items-center gap-2 px-2.5 py-1 rounded-md bg-[#0A0C10]/80 backdrop-blur-sm border border-amber-500/35 text-xs font-mono tabular-nums text-amber-200">
+            <span className="w-1.5 h-1.5 rounded-full bg-amber-400 animate-pulse" />
+            <span>{simHudLabel}</span>
+          </div>
+        )}
+
         {/* Transient LED Hover Probe (only visible while actively hovering a puck/LED) */}
         {hoveredLed && (
           <div className="pointer-events-none absolute bottom-2.5 left-3 z-10 inline-flex items-center gap-2 px-2 py-0.5 sm:px-2.5 sm:py-1 rounded bg-[#0A0C10]/85 border border-[#232936] text-xs font-mono tabular-nums text-[#E2E8F0]">
@@ -959,7 +1295,7 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
             </span>
           )}
 
-          <div className="flex flex-wrap items-center gap-2 sm:gap-3.5 ml-auto">
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3 ml-auto">
             {/* View Mode Segmented Control */}
             <div className="flex items-center p-0.5 bg-[#0A0C10] border border-[#202634] rounded-md">
               {(
@@ -984,6 +1320,69 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
                 </button>
               ))}
             </div>
+
+            {/* Sky Mode Selector (Auto live sunrise/sunset + manual overrides) */}
+            <div className="flex items-center gap-1">
+              <div
+                className="flex items-center p-0.5 bg-[#0A0C10] border border-[#202634] rounded-md"
+                title={`Sky lighting · Auto follows sunrise/sunset for ${location.label}`}
+              >
+                {(
+                  [
+                    { id: 'auto', label: 'Auto' },
+                    { id: 'day', label: 'Day' },
+                    { id: 'dusk', label: 'Dusk' },
+                    { id: 'night', label: 'Night' },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => {
+                      if (isSimulatingCycle && item.id !== 'auto') {
+                        setIsSimulatingCycle(false);
+                        setSimHudLabel(null);
+                      }
+                      onUpdatePreviewSettings({
+                        skyMode: item.id,
+                        ambient: item.id === 'dusk' ? 'dusk' : 'night',
+                      });
+                    }}
+                    className={`px-2 py-1 text-xs font-medium rounded transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                      skyMode === item.id
+                        ? 'bg-[#1D2434] text-[#F8FAFC]'
+                        : 'text-[#64748B] hover:text-[#CBD5E1]'
+                    }`}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+
+              <button
+                type="button"
+                onClick={toggleCycleSimulation}
+                title={
+                  isSimulatingCycle
+                    ? 'Stop 24-hour sky preview and return to live time'
+                    : `Preview 24-hour sunrise/sunset cycle for ${location.label}`
+                }
+                aria-label={isSimulatingCycle ? 'Stop 24-hour sky preview' : 'Preview 24-hour sky cycle'}
+                className={`inline-flex items-center gap-1 px-2 py-1.5 text-xs font-medium rounded-md border transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                  isSimulatingCycle
+                    ? 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+                    : 'bg-[#0A0C10] text-[#94A3B8] border-[#202634] hover:text-[#F1F5F9] hover:border-[#2E3648]'
+                }`}
+              >
+                {isSimulatingCycle ? (
+                  <Square className="w-3 h-3 fill-current" />
+                ) : (
+                  <Play className="w-3 h-3 fill-current" />
+                )}
+                <span>24h</span>
+              </button>
+            </div>
+
             {/* Preview Beam Throw / Color Mixing Spread */}
             <div
               className="flex items-center gap-2"
@@ -1006,19 +1405,6 @@ export const RooflinePreview: React.FC<RooflinePreviewProps> = ({
                 {beamThrow}%
               </span>
             </div>
-
-            {/* Ambient backdrop toggle */}
-            <button
-              type="button"
-              onClick={() =>
-                onUpdatePreviewSettings({ ambient: ambient === 'night' ? 'dusk' : 'night' })
-              }
-              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs text-[#94A3B8] hover:text-[#F1F5F9] rounded-md bg-[#0A0C10] border border-[#202634] hover:border-[#2E3648] transition-colors whitespace-nowrap shrink-0 cursor-pointer"
-              title="Toggle night or dusk architectural backdrop"
-            >
-              {ambient === 'night' ? <Moon className="w-3.5 h-3.5" /> : <Sun className="w-3.5 h-3.5" />}
-              <span>{ambient === 'night' ? 'Night' : 'Dusk'}</span>
-            </button>
 
             {/* Compact / Tall Preview Size Toggle */}
             <button

@@ -105,11 +105,13 @@ export interface DeviceConfig {
 }
 
 export type PreviewMode = 'house' | 'strip' | 'ledstrip' | 'grid';
+export type PreviewSkyMode = 'auto' | 'day' | 'dusk' | 'night';
 
 export interface StripPreviewSettings {
   mode: PreviewMode;
   beamThrow: number; // 60..220
   ambient: 'night' | 'dusk';
+  skyMode?: PreviewSkyMode;
   isCompact: boolean;
   isPinned: boolean;
 }

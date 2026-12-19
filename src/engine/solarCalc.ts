@@ -510,3 +510,171 @@ export function calculateSolarBrightness(
     duskEnd,
   };
 }
+
+export type SolarSkyPhase = 'day' | 'sunrise' | 'sunset' | 'night';
+
+export interface SolarSkyAnchors {
+  dateKey: string;
+  latitude: number;
+  longitude: number;
+  yesterdaySunsetMs: number | null;
+  todaySunriseMs: number | null;
+  todaySunsetMs: number | null;
+  tomorrowSunriseMs: number | null;
+  daylightMinutes: number | null;
+}
+
+export interface SolarSkyState {
+  daylight: number; // 0 = deep night, 0.5 = exact sunrise/sunset, 1 = full day
+  twilightGlow: number; // 0..1 horizon glow intensity peaking at sunrise/sunset
+  twilightSide: 'left' | 'right'; // 'left' near sunrise, 'right' near sunset
+  celestialBody: 'sun' | 'moon';
+  celestialProgress: number; // 0 (left horizon) -> 1 (right horizon)
+  phase: SolarSkyPhase;
+  sunriseMs: number | null;
+  sunsetMs: number | null;
+}
+
+/**
+ * Computes and returns the cached solar anchor timestamps for a calendar day
+ * so high-frequency canvas animation loops avoid recalculating NOAA trig every frame.
+ */
+export function getSolarSkyAnchors(date: Date, location: SolarLocation): SolarSkyAnchors {
+  const y = date.getFullYear();
+  const m = date.getMonth();
+  const d = date.getDate();
+  const dateKey = `${y}-${m + 1}-${d}`;
+
+  const today = calculateSolarTimes(new Date(y, m, d, 12, 0, 0, 0), location.latitude, location.longitude);
+  const yesterday = calculateSolarTimes(new Date(y, m, d - 1, 12, 0, 0, 0), location.latitude, location.longitude);
+  const tomorrow = calculateSolarTimes(new Date(y, m, d + 1, 12, 0, 0, 0), location.latitude, location.longitude);
+
+  return {
+    dateKey,
+    latitude: location.latitude,
+    longitude: location.longitude,
+    yesterdaySunsetMs: yesterday.sunset ? yesterday.sunset.getTime() : null,
+    todaySunriseMs: today.sunrise ? today.sunrise.getTime() : null,
+    todaySunsetMs: today.sunset ? today.sunset.getTime() : null,
+    tomorrowSunriseMs: tomorrow.sunrise ? tomorrow.sunrise.getTime() : null,
+    daylightMinutes: today.daylightMinutes,
+  };
+}
+
+/**
+ * Computes gradual day-to-night sky illumination and left-to-right sun/moon arc progress:
+ *  - Sun travels 0 -> 1 from sunrise to sunset (reaching the right edge right at sunset)
+ *  - Moon travels 0 -> 1 from sunset to next sunrise (reaching the right edge right at sunrise)
+ *  - Sky transitions smoothly over +/- 45 minutes around sunrise and sunset
+ */
+export function computeSolarSkyFromAnchors(nowMs: number, anchors: SolarSkyAnchors): SolarSkyState {
+  const { todaySunriseMs, todaySunsetMs, yesterdaySunsetMs, tomorrowSunriseMs, daylightMinutes } = anchors;
+
+  // Polar midnight sun / polar night fallback
+  if (todaySunriseMs === null || todaySunsetMs === null) {
+    const isMidnightSun = (daylightMinutes ?? 0) >= 720;
+    const d = new Date(nowMs);
+    const midnightMs = new Date(d.getFullYear(), d.getMonth(), d.getDate(), 0, 0, 0, 0).getTime();
+    const progress = Math.max(0, Math.min(1, (nowMs - midnightMs) / 86400000));
+    return {
+      daylight: isMidnightSun ? 1 : 0,
+      twilightGlow: 0,
+      twilightSide: progress < 0.5 ? 'left' : 'right',
+      celestialBody: isMidnightSun ? 'sun' : 'moon',
+      celestialProgress: progress,
+      phase: isMidnightSun ? 'day' : 'night',
+      sunriseMs: null,
+      sunsetMs: null,
+    };
+  }
+
+  const dayDurationMs = Math.max(60000, todaySunsetMs - todaySunriseMs);
+  const isDaytime = nowMs >= todaySunriseMs && nowMs < todaySunsetMs;
+
+  let celestialBody: 'sun' | 'moon';
+  let celestialProgress: number;
+  let nightDurationMs: number;
+
+  if (isDaytime) {
+    celestialBody = 'sun';
+    celestialProgress = Math.max(0, Math.min(1, (nowMs - todaySunriseMs) / dayDurationMs));
+    const nextSunrise = tomorrowSunriseMs ?? todaySunriseMs + 86400000;
+    nightDurationMs = Math.max(60000, nextSunrise - todaySunsetMs);
+  } else {
+    celestialBody = 'moon';
+    if (nowMs >= todaySunsetMs) {
+      const nightStart = todaySunsetMs;
+      const nightEnd = tomorrowSunriseMs ?? todaySunriseMs + 86400000;
+      nightDurationMs = Math.max(60000, nightEnd - nightStart);
+      celestialProgress = Math.max(0, Math.min(1, (nowMs - nightStart) / nightDurationMs));
+    } else {
+      const nightStart = yesterdaySunsetMs ?? todaySunsetMs - 86400000;
+      const nightEnd = todaySunriseMs;
+      nightDurationMs = Math.max(60000, nightEnd - nightStart);
+      celestialProgress = Math.max(0, Math.min(1, (nowMs - nightStart) / nightDurationMs));
+    }
+  }
+
+  // Smooth transition half-window around sunrise and sunset (45 min default, bounded for short nights/days)
+  const halfTransitionMs = Math.min(
+    45 * 60 * 1000,
+    dayDurationMs * 0.4,
+    nightDurationMs * 0.4
+  );
+
+  // Determine nearest sunrise and sunset anchor to handle cross-midnight transitions smoothly
+  const candidateSunrises = [todaySunriseMs, ...(tomorrowSunriseMs !== null ? [tomorrowSunriseMs] : [])];
+  const candidateSunsets = [todaySunsetMs, ...(yesterdaySunsetMs !== null ? [yesterdaySunsetMs] : [])];
+
+  let nearestSunrise = todaySunriseMs;
+  for (const sr of candidateSunrises) {
+    if (Math.abs(nowMs - sr) < Math.abs(nowMs - nearestSunrise)) nearestSunrise = sr;
+  }
+  let nearestSunset = todaySunsetMs;
+  for (const ss of candidateSunsets) {
+    if (Math.abs(nowMs - ss) < Math.abs(nowMs - nearestSunset)) nearestSunset = ss;
+  }
+
+  const distToSunrise = nowMs - nearestSunrise;
+  const distToSunset = nowMs - nearestSunset;
+
+  let daylight: number;
+  let twilightSide: 'left' | 'right';
+  let phase: SolarSkyPhase;
+
+  if (Math.abs(distToSunrise) <= halfTransitionMs) {
+    // Gradual sunrise transition: -halfTransitionMs (0) -> sunrise (0.5) -> +halfTransitionMs (1)
+    const t = (distToSunrise + halfTransitionMs) / (2 * halfTransitionMs);
+    daylight = cosineEase(t);
+    twilightSide = 'left';
+    phase = 'sunrise';
+  } else if (Math.abs(distToSunset) <= halfTransitionMs) {
+    // Gradual sunset transition: -halfTransitionMs (1) -> sunset (0.5) -> +halfTransitionMs (0)
+    const t = (distToSunset + halfTransitionMs) / (2 * halfTransitionMs);
+    daylight = cosineEase(1 - t);
+    twilightSide = 'right';
+    phase = 'sunset';
+  } else if (isDaytime) {
+    daylight = 1;
+    twilightSide = celestialProgress < 0.5 ? 'left' : 'right';
+    phase = 'day';
+  } else {
+    daylight = 0;
+    twilightSide = celestialProgress < 0.5 ? 'right' : 'left';
+    phase = 'night';
+  }
+
+  const twilightGlow = Math.pow(Math.sin(Math.PI * Math.max(0, Math.min(1, daylight))), 1.25);
+
+  return {
+    daylight,
+    twilightGlow,
+    twilightSide,
+    celestialBody,
+    celestialProgress,
+    phase,
+    sunriseMs: todaySunriseMs,
+    sunsetMs: todaySunsetMs,
+  };
+}
+

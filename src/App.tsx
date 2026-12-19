@@ -73,6 +73,7 @@ import type {
   LightStrip,
   PacketSnapshot,
   PreviewMode,
+  PreviewSkyMode,
   RGB,
   ScenePreset,
   ScheduleConfig,
@@ -206,11 +207,13 @@ const DEFAULT_PREVIEW_SETTINGS: StripPreviewSettings = {
   mode: 'house',
   beamThrow: 125,
   ambient: 'night',
+  skyMode: 'auto',
   isCompact: false,
   isPinned: true,
 };
 
 const VALID_PREVIEW_MODES = new Set<PreviewMode>(['house', 'strip', 'ledstrip', 'grid']);
+const VALID_PREVIEW_SKY_MODES = new Set<PreviewSkyMode>(['auto', 'day', 'dusk', 'night']);
 
 function loadLegacyPreviewThrow(): number {
   try {
@@ -242,9 +245,13 @@ function sanitizeClientPreviewSettings(
       : fallback.beamThrow;
   const ambient: 'night' | 'dusk' =
     obj.ambient === 'dusk' ? 'dusk' : obj.ambient === 'night' ? 'night' : fallback.ambient;
+  const skyMode: PreviewSkyMode =
+    typeof obj.skyMode === 'string' && VALID_PREVIEW_SKY_MODES.has(obj.skyMode as PreviewSkyMode)
+      ? (obj.skyMode as PreviewSkyMode)
+      : fallback.skyMode || 'auto';
   const isCompact = typeof obj.isCompact === 'boolean' ? obj.isCompact : fallback.isCompact;
   const isPinned = typeof obj.isPinned === 'boolean' ? obj.isPinned : fallback.isPinned;
-  return { mode, beamThrow, ambient, isCompact, isPinned };
+  return { mode, beamThrow, ambient, skyMode, isCompact, isPinned };
 }
 
 function createInitialStrip(overrides?: Partial<LightStrip>): LightStrip {
@@ -3400,6 +3407,7 @@ export default function App() {
             ledCount={device.ledCount}
             previewSettings={previewSettings}
             onUpdatePreviewSettings={handleUpdatePreviewSettings}
+            location={schedule.location}
             kitLabel={kitLabel}
             activeLayerCount={layers.filter((l) => l.enabled).length}
             isStreaming={isStreaming}
