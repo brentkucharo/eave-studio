@@ -1446,11 +1446,10 @@ export default function App() {
         }
         if (data.stripStatuses && !bridgeConnectedRef.current) {
           applyServerStripStatuses(data.stripStatuses);
-          if (
-            on &&
-            Array.isArray(data.stripStatuses) &&
-            data.stripStatuses.some((s: StripRuntimeStatus) => s.isStreaming)
-          ) {
+          const statusValues = Object.values(
+            data.stripStatuses as Record<string, StripRuntimeStatus>
+          );
+          if (on && statusValues.some((s) => s.isStreaming)) {
             setHeadlessStreaming(true);
           }
         } else {
@@ -1502,10 +1501,13 @@ export default function App() {
             },
           }));
           await sendRazerModeForStrip(current, false);
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
         }
         const ok = await sendPowerForStrip(current, on);
         if (ok && on && isClientBridgeMode) {
+          await new Promise((resolve) => window.setTimeout(resolve, 850));
           await sendRazerModeForStrip(current, true);
+          await new Promise((resolve) => window.setTimeout(resolve, 200));
           setStripDraftModes((prev) => ({ ...prev, [current.id]: false }));
           setStripStatuses((prev) => ({
             ...prev,

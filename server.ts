@@ -539,6 +539,7 @@ interface StripRuntime {
   framesSent: number;
   isPoweredOn: boolean | null;
   lastPowerCommandAt: number;
+  streamOpSeq: number;
   activeRuleName: string | null;
   comboPresetId: string | null;
   comboStepIndex: number;
@@ -551,6 +552,10 @@ const stripRuntimes = new Map<string, StripRuntime>();
 let lastScheduleEvent: { ruleName: string; action: string; triggeredAt: number } | null = null;
 const triggeredMinuteKeys = new Set<string>();
 
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 function getOrCreateRuntime(stripId: string): StripRuntime {
   let rt = stripRuntimes.get(stripId);
   if (!rt) {
@@ -561,6 +566,7 @@ function getOrCreateRuntime(stripId: string): StripRuntime {
       framesSent: 0,
       isPoweredOn: null,
       lastPowerCommandAt: 0,
+      streamOpSeq: 0,
       activeRuleName: null,
       comboPresetId: null,
       comboStepIndex: 0,
@@ -702,6 +708,7 @@ function syncStripComboStep(strip: LightStrip, rt: StripRuntime, now: number, fo
 function stopStripStream(stripId: string, sendDisablePacket = false, persistStop = true): void {
   const rt = stripRuntimes.get(stripId);
   if (rt) {
+    rt.streamOpSeq++;
     if (rt.timer) {
       clearInterval(rt.timer);
       rt.timer = null;
@@ -944,11 +951,13 @@ async function startStripSceneStream(
   stripId: string,
   ruleName: string,
   resetEngine = true,
-  fadeIn?: ActiveFadeIn | null
+  fadeIn?: ActiveFadeIn | null,
+  options?: { skipPowerCommand?: boolean; wakeDelayMs?: number }
 ): Promise<boolean> {
   const strip = serverState.strips.find((s) => s.id === stripId);
   if (!strip) return false;
   const rt = getOrCreateRuntime(strip.id);
+  const wasAlreadyPoweredOn = rt.isPoweredOn === true;
 
   // Ensure combo preset initializes its active step layers before starting
   syncStripComboStep(strip, rt, Date.now(), resetEngine);
@@ -956,6 +965,8 @@ async function startStripSceneStream(
   if (!isValidPrivateLanIp(strip.device.ip) || strip.layers.length === 0) return false;
 
   stopStripStream(strip.id, false, false);
+  const opSeq = ++rt.streamOpSeq;
+
   if (resetEngine) {
     rt.engine.reset();
   }
@@ -963,14 +974,34 @@ async function startStripSceneStream(
 
   rt.fadeIn = fadeIn ?? null;
   rt.activeRuleName = ruleName;
+  rt.isPoweredOn = true;
+  rt.lastPowerCommandAt = Date.now();
   strip.isStreaming = true;
   serverState.updatedAt = Date.now();
   savePersistedState();
 
-  // Power on and enable Razer mode
-  await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+  // 1. Power on (unless caller already just sent the turn-on UDP packet)
+  if (!options?.skipPowerCommand) {
+    await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+  }
+
+  // 2. Give Govee Wi-Fi controller time to finish power-on wake-up before accepting Razer mode
+  const wakeDelayMs =
+    typeof options?.wakeDelayMs === 'number'
+      ? Math.max(0, options.wakeDelayMs)
+      : wasAlreadyPoweredOn
+        ? 0
+        : 850;
+  if (wakeDelayMs > 0) {
+    await sleep(wakeDelayMs);
+    if (rt.streamOpSeq !== opSeq) return false;
+  }
+
+  // 3. Enable Razer DreamView mode and let firmware settle before the first RGB frame
   const enablePkt = buildRazerEnablePacket(true);
   await sendUdpPayload(strip.device.ip, wrapRazerCommand(enablePkt).json).catch(() => {});
+  await sleep(200);
+  if (rt.streamOpSeq !== opSeq) return false;
 
   // Immediately push an initial 0% black frame when fading in so lights don't flash before the first interval tick
   if (rt.fadeIn) {
@@ -2327,8 +2358,9 @@ app.post('/api/govee/power', async (req, res) => {
       stopStripStream(s.id, false, true);
     }
     if (wasStreaming) {
-      // Exit Razer mode before power off so the strip stays off cleanly
+      // Exit Razer mode and pause briefly before power off so the strip stays off cleanly
       await sendUdpPayload(ip, wrapRazerCommand(buildRazerEnablePacket(false)).json).catch(() => {});
+      await sleep(100);
     }
   } else {
     for (const s of matchingStrips) {
@@ -2350,7 +2382,14 @@ app.post('/api/govee/power', async (req, res) => {
       rt.isPoweredOn = on;
       rt.lastPowerCommandAt = now;
       if (on && !isCloudHosted && s.layers.length > 0 && !rt.timer) {
-        const started = await startStripSceneStream(s.id, resolvePresetName(s.activePresetId), false);
+        // Power ON packet was just sent; wait for Govee controller wake-up before enabling Razer mode
+        const started = await startStripSceneStream(
+          s.id,
+          resolvePresetName(s.activePresetId),
+          false,
+          null,
+          { skipPowerCommand: true, wakeDelayMs: 850 }
+        );
         if (started) startedStream = true;
       }
     }
