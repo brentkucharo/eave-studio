@@ -37,6 +37,7 @@ import {
   type SolarBrightnessState,
 } from './src/engine/solarCalc.ts';
 import { MatterBridgeController } from './src/server/matterBridge.ts';
+import { SelfUpdaterController } from './src/server/selfUpdater.ts';
 import type {
   ActivityLogCategory,
   ActivityLogEntry,
@@ -1304,6 +1305,24 @@ function notifyMatterStripState(stripId: string): void {
     .catch(() => {});
 }
 
+// ============================================================================
+// Built-In GitHub Self-Updater (Check & One-Click Reload in Docker/Local)
+// ============================================================================
+const SERVER_BOOT_ID = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+
+const selfUpdater = new SelfUpdaterController({
+  appDir: __dirname,
+  dataDir: DATA_DIR,
+  supported: !isCloudHosted,
+  onLog: (category, action, details) => {
+    recordActivityLog('system', category, action, details);
+  },
+});
+
+if (!isCloudHosted) {
+  selfUpdater.startPeriodicChecks(15 * 60 * 1000);
+}
+
 // Log server startup & auto-resume all strips that were streaming when stopped
 {
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone;
@@ -2345,6 +2364,76 @@ app.post('/api/matter/reset', async (_req, res) => {
 });
 
 // ============================================================================
+// In-App Self-Updater API Routes
+// ============================================================================
+app.get('/api/updates/status', (_req, res) => {
+  res.json({
+    ok: true,
+    bootId: SERVER_BOOT_ID,
+    update: selfUpdater.getStatus(),
+  });
+});
+
+app.post('/api/updates/check', async (_req, res) => {
+  try {
+    const update = await selfUpdater.checkForUpdates();
+    res.json({
+      ok: true,
+      bootId: SERVER_BOOT_ID,
+      update,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Update check failed',
+    });
+  }
+});
+
+app.post('/api/updates/apply', (_req, res) => {
+  const current = selfUpdater.getStatus();
+  if (!current.supported) {
+    res.status(400).json({
+      ok: false,
+      error: 'In-app updates are only available on local or Docker installations.',
+    });
+    return;
+  }
+  if (!current.configured) {
+    res.status(400).json({
+      ok: false,
+      error: 'Update repository is not configured on this server.',
+    });
+    return;
+  }
+  if (
+    current.stage === 'downloading' ||
+    current.stage === 'installing' ||
+    current.stage === 'building' ||
+    current.stage === 'restarting'
+  ) {
+    res.status(202).json({
+      ok: true,
+      bootId: SERVER_BOOT_ID,
+      update: current,
+    });
+    return;
+  }
+
+  void selfUpdater.applyUpdate(async () => {
+    stopAllStripStreams(false, false);
+    selfUpdater.stop();
+    await matterBridge.stop();
+  });
+
+  res.status(202).json({
+    ok: true,
+    bootId: SERVER_BOOT_ID,
+    update: selfUpdater.getStatus(),
+  });
+});
+
+// ============================================================================
 // Govee LAN UDP Control & Server-Side Continuous Streaming Routes
 // ============================================================================
 
@@ -2355,6 +2444,7 @@ app.get('/api/govee/health', (_req, res) => {
   const anyStreaming = isAnyStripStreaming();
   res.json({
     ok: true,
+    bootId: SERVER_BOOT_ID,
     udpPort: GOVEE_UDP_PORT,
     isCloudHosted,
     headlessStreaming: anyStreaming,
@@ -2363,6 +2453,7 @@ app.get('/api/govee/health', (_req, res) => {
     totalFramesSent: getTotalFramesSent(),
     headlessActiveRuleName: selectedRt?.activeRuleName ?? null,
     matterStateVersion,
+    updateAvailable: selfUpdater.isUpdateAvailable(),
     stripStatuses: buildStripStatuses(),
   });
 });

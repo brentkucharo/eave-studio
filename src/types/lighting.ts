@@ -297,5 +297,36 @@ export interface MatterBridgeStatus {
   error: string | null;
 }
 
+export type AppUpdateStage =
+  | 'idle'
+  | 'checking'
+  | 'downloading'
+  | 'installing'
+  | 'building'
+  | 'restarting'
+  | 'error';
+
+export interface AppUpdateStatus {
+  supported: boolean;
+  configured: boolean;
+  repo: string | null;
+  branch: string;
+  currentCommit: string | null;
+  currentCommitShort: string | null;
+  latestCommit: string | null;
+  latestCommitShort: string | null;
+  latestMessage: string | null;
+  latestDate: string | null;
+  latestAuthor: string | null;
+  commitUrl: string | null;
+  updateAvailable: boolean;
+  stage: AppUpdateStage;
+  stageMessage: string | null;
+  lastCheckedAt: number | null;
+  error: string | null;
+  isLiveOverride: boolean;
+}
+
+
 
 

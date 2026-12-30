@@ -24,5 +24,10 @@ services:
       # Set your local IANA timezone so Sunrise/Sunset and fixed timers match your clock:
       # e.g. America/New_York, America/Chicago, America/Denver, America/Los_Angeles
       - TZ=America/Los_Angeles
+      # In-app updates auto-detect the public GitHub repo from GHCR images.
+      # Uncomment below only if building locally or tracking a different fork/branch:
+      # - EAVE_UPDATE_REPO=<your-github-username>/<your-repo-name>
+      # - EAVE_UPDATE_BRANCH=main
     volumes:
       - ./data:/app/data
+

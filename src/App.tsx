@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDownToLine,
   CalendarClock,
   Check,
   ChevronDown,
@@ -35,6 +36,7 @@ import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
 import { PWAInstallButton } from './components/PWAInstallButton';
 import { RooflinePreview } from './components/RooflinePreview';
 import { SchedulePanel } from './components/SchedulePanel';
+import { UpdatesPanel } from './components/UpdatesPanel';
 import { normalizeLayerColors, sanitizeHexColor } from './engine/colorHsv';
 import {
   createLayer,
@@ -68,6 +70,7 @@ import {
   resolveRuleStartTimeForDate,
 } from './engine/solarCalc';
 import type {
+  AppUpdateStatus,
   ColorSwatch,
   DeviceConfig,
   DiscoveredDevice,
@@ -88,8 +91,17 @@ import type {
   StripRuntimeStatus,
 } from './types/lighting';
 
-type ActiveTab = 'home' | 'studio' | 'presets' | 'schedule' | 'lan' | 'matter' | 'logs' | 'protocol';
-type SettingsSubTab = 'lan' | 'matter' | 'logs' | 'protocol';
+type ActiveTab =
+  | 'home'
+  | 'studio'
+  | 'presets'
+  | 'schedule'
+  | 'lan'
+  | 'matter'
+  | 'updates'
+  | 'logs'
+  | 'protocol';
+type SettingsSubTab = 'lan' | 'matter' | 'updates' | 'logs' | 'protocol';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
 const STORAGE_STRIPS_KEY = 'eave-studio:light-strips:v2';
@@ -491,6 +503,9 @@ export default function App() {
   const matterConfigRef = useRef<MatterConfig>(matterConfig);
   matterConfigRef.current = matterConfig;
   const lastMatterVersionRef = useRef<number | null>(null);
+  const [updateStatus, setUpdateStatus] = useState<AppUpdateStatus | null>(null);
+  const [serverBootId, setServerBootId] = useState<string | null>(null);
+  const lastUpdateAvailableRef = useRef<boolean>(false);
   const [solarClockMs, setSolarClockMs] = useState<number>(() => Date.now());
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
@@ -1016,6 +1031,9 @@ export default function App() {
     fetch('/api/govee/health')
       .then((r) => r.json())
       .then((data) => {
+        if (typeof data?.bootId === 'string') {
+          setServerBootId(data.bootId);
+        }
         if (typeof data?.isCloudHosted === 'boolean') {
           setIsCloudHosted(data.isCloudHosted);
         }
@@ -1024,6 +1042,19 @@ export default function App() {
         }
         if (!data?.isCloudHosted && data?.stripStatuses) {
           applyServerStripStatuses(data.stripStatuses);
+        }
+      })
+      .catch(() => {});
+
+    fetch('/api/updates/status')
+      .then((r) => r.json())
+      .then((data) => {
+        if (data?.ok) {
+          if (typeof data.bootId === 'string') setServerBootId(data.bootId);
+          if (data.update) {
+            setUpdateStatus(data.update);
+            lastUpdateAvailableRef.current = Boolean(data.update.updateAvailable);
+          }
         }
       })
       .catch(() => {});
@@ -1161,9 +1192,26 @@ export default function App() {
         .then((r) => r.json())
         .then((data) => {
           if (data?.ok && !data.isCloudHosted) {
+            if (typeof data.bootId === 'string') {
+              setServerBootId(data.bootId);
+            }
             setHeadlessStreaming(Boolean(data.headlessStreaming));
             if (data.stripStatuses) {
               applyServerStripStatuses(data.stripStatuses);
+            }
+            if (
+              typeof data.updateAvailable === 'boolean' &&
+              data.updateAvailable !== lastUpdateAvailableRef.current
+            ) {
+              lastUpdateAvailableRef.current = data.updateAvailable;
+              fetch('/api/updates/status')
+                .then((r) => r.json())
+                .then((upd) => {
+                  if (upd?.ok && upd.update) {
+                    setUpdateStatus(upd.update);
+                  }
+                })
+                .catch(() => {});
             }
             if (typeof data.matterStateVersion === 'number') {
               if (
@@ -3220,6 +3268,7 @@ export default function App() {
   const isSettingsWorkspace =
     activeTab === 'lan' ||
     activeTab === 'matter' ||
+    activeTab === 'updates' ||
     activeTab === 'logs' ||
     activeTab === 'protocol';
   const selectedPowerBusy = powerBusyByStrip[selectedStrip.id] || null;
@@ -3247,6 +3296,7 @@ export default function App() {
   const settingsTabs = [
     { id: 'lan', label: 'Manage Light Strips', Icon: Wifi },
     { id: 'matter', label: 'Matter / Google Home', Icon: Waypoints },
+    { id: 'updates', label: 'Updates', Icon: ArrowDownToLine },
     { id: 'logs', label: 'Logs', Icon: ScrollText },
     { id: 'protocol', label: 'Protocol', Icon: Terminal },
   ] as const;
@@ -3293,8 +3343,24 @@ export default function App() {
             })}
           </nav>
 
-          {/* Zone 3: PWA Install & Settings */}
+          {/* Zone 3: Update Notification, PWA Install & Settings */}
           <div className="flex items-center gap-2 shrink-0">
+            {updateStatus?.updateAvailable && !isCloudHosted && (
+              <button
+                type="button"
+                onClick={() => openSettingsSubTab('updates')}
+                title={
+                  updateStatus.latestMessage
+                    ? `Update available (${updateStatus.latestCommitShort}): ${updateStatus.latestMessage}`
+                    : 'An Eave Studio update is available'
+                }
+                className="inline-flex items-center gap-1.5 min-h-[36px] md:min-h-0 md:h-8 px-2.5 rounded-md bg-amber-500 hover:bg-amber-400 text-[#0A0C10] text-xs font-semibold transition-colors whitespace-nowrap shrink-0 cursor-pointer"
+              >
+                <ArrowDownToLine className="w-3.5 h-3.5" />
+                <span>Update</span>
+              </button>
+            )}
+
             <PWAInstallButton />
 
             <button
@@ -3302,7 +3368,7 @@ export default function App() {
               onClick={() => openSettingsSubTab(lastSettingsSubTab)}
               aria-label="Settings"
               aria-current={isSettingsWorkspace ? 'page' : undefined}
-              title="Settings — Manage Light Strips, Logs, Protocol"
+              title="Settings — Light Strips, Matter, Updates, Logs, Protocol"
               className={`inline-flex items-center justify-center min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 md:w-8 md:h-8 rounded-md border transition-colors shrink-0 cursor-pointer ${
                 isSettingsWorkspace
                   ? 'bg-amber-500/15 border-amber-500/50 text-amber-400'
@@ -3895,6 +3961,15 @@ export default function App() {
                 matterConfig={matterConfig}
                 isCloudHosted={isCloudHosted}
                 onUpdateMatterConfig={handleUpdateMatterConfig}
+              />
+            )}
+
+            {activeTab === 'updates' && (
+              <UpdatesPanel
+                updateStatus={updateStatus}
+                serverBootId={serverBootId}
+                isCloudHosted={isCloudHosted}
+                onUpdateStatusChange={setUpdateStatus}
               />
             )}
 
