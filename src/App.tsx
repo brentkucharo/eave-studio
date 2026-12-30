@@ -3,6 +3,7 @@ import {
   CalendarClock,
   Check,
   ChevronDown,
+  Home,
   LayoutGrid,
   Lock,
   Pause,
@@ -22,6 +23,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { ActivityLogPanel } from './components/ActivityLogPanel';
+import { HomeDashboard } from './components/HomeDashboard';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
 import { LayerStackPanel } from './components/LayerStackPanel';
@@ -82,7 +84,7 @@ import type {
   StripRuntimeStatus,
 } from './types/lighting';
 
-type ActiveTab = 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
+type ActiveTab = 'home' | 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
 type SettingsSubTab = 'lan' | 'logs' | 'protocol';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
@@ -443,7 +445,7 @@ export default function App() {
     loadInitialSelectedStripId(initialStrips)
   );
 
-  const [activeTab, setActiveTab] = useState<ActiveTab>('studio');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('home');
   const [lastSettingsSubTab, setLastSettingsSubTab] = useState<SettingsSubTab>('lan');
   const [isPlaying, setIsPlaying] = useState(true);
 
@@ -458,7 +460,9 @@ export default function App() {
   const [stripStatuses, setStripStatuses] = useState<
     Record<string, { isStreaming: boolean; framesSent: number; isPoweredOn?: boolean | null }>
   >({});
-  const [powerBusy, setPowerBusy] = useState<'on' | 'off' | null>(null);
+  const [powerBusyByStrip, setPowerBusyByStrip] = useState<Record<string, 'on' | 'off'>>({});
+  const activeTabRef = useRef<ActiveTab>('home');
+  const stripBrightnessSyncTimersRef = useRef<Map<string, number>>(new Map());
   const [comboLastSwitchAtByStrip, setComboLastSwitchAtByStrip] = useState<Record<string, number>>(
     () => {
       const now = Date.now();
@@ -698,6 +702,10 @@ export default function App() {
   }, [isPlaying]);
 
   useEffect(() => {
+    activeTabRef.current = activeTab;
+  }, [activeTab]);
+
+  useEffect(() => {
     isCloudHostedRef.current = isCloudHosted;
   }, [isCloudHosted]);
 
@@ -761,6 +769,50 @@ export default function App() {
       }));
     },
     [updateSelectedStrip]
+  );
+
+  const setStripMasterBrightness = useCallback(
+    (stripId: string, value: number) => {
+      const clamped = Math.max(5, Math.min(100, Math.round(value)));
+      clearStripFadeIn(stripId);
+      setStrips((prev) =>
+        prev.map((s) => (s.id === stripId ? { ...s, masterBrightness: clamped } : s))
+      );
+
+      // Sync directly to backend for any strip adjusted from the Home dashboard
+      if (stripId !== selectedStripIdRef.current || Boolean(stripDraftModesRef.current[stripId])) {
+        const existingTimer = stripBrightnessSyncTimersRef.current.get(stripId);
+        if (existingTimer !== undefined) {
+          window.clearTimeout(existingTimer);
+        }
+        const timerId = window.setTimeout(() => {
+          stripBrightnessSyncTimersRef.current.delete(stripId);
+          const target = stripsRef.current.find((s) => s.id === stripId);
+          if (!target) return;
+          fetch('/api/schedule/sync', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              stripId,
+              layers: target.layers,
+              masterBrightness: clamped,
+              activePresetId: target.activePresetId,
+              comboStepIndex: target.comboStepIndex ?? 0,
+            }),
+          })
+            .then((r) => r.json())
+            .then((data) => {
+              if (data?.ok) {
+                setServerSyncedAt(data.updatedAt || Date.now());
+                setHeadlessStreaming(Boolean(data.headlessStreaming));
+              }
+            })
+            .catch(() => {});
+        }, 120);
+        stripBrightnessSyncTimersRef.current.set(stripId, timerId);
+      }
+    },
+    [clearStripFadeIn]
   );
 
   const setMasterBrightness = useCallback(
@@ -1282,10 +1334,12 @@ export default function App() {
       const solarVal = solarBrightnessValueRef.current;
       const nowEpochMs = Date.now();
 
+      const isHomeView = activeTabRef.current === 'home';
+
       for (const strip of allStrips) {
         const isSelected = strip.id === activeId;
         const isBgBridgeStreaming = !isSelected && useBrowserBridge && Boolean(statuses[strip.id]?.isStreaming);
-        if ((isSelected && isPlayingRef.current) || isBgBridgeStreaming) {
+        if ((isSelected && isPlayingRef.current) || isHomeView || isBgBridgeStreaming) {
           const eng = getEngineForStrip(strip.id);
           const activeFade = fadeInByStripRef.current.get(strip.id);
           let br: number;
@@ -1482,47 +1536,72 @@ export default function App() {
     [appendLog, getApiEndpoint, applyServerStripStatuses]
   );
 
+  const sendPowerForStripId = useCallback(
+    async (stripId: string, on: boolean) => {
+      const target = stripsRef.current.find((s) => s.id === stripId);
+      if (!target) return;
+      setPowerBusyByStrip((prev) => ({ ...prev, [stripId]: on ? 'on' : 'off' }));
+      try {
+        const isClientBridgeMode = isCloudHostedRef.current || bridgeConnectedRef.current;
+        if (!on && isClientBridgeMode) {
+          setStripStatuses((prev) => ({
+            ...prev,
+            [target.id]: {
+              isStreaming: false,
+              framesSent: prev[target.id]?.framesSent ?? 0,
+              isPoweredOn: false,
+            },
+          }));
+          await sendRazerModeForStrip(target, false);
+          await new Promise((resolve) => window.setTimeout(resolve, 100));
+        }
+        const ok = await sendPowerForStrip(target, on);
+        if (ok && on && isClientBridgeMode) {
+          await new Promise((resolve) => window.setTimeout(resolve, 850));
+          await sendRazerModeForStrip(target, true);
+          await new Promise((resolve) => window.setTimeout(resolve, 200));
+          setStripDraftModes((prev) => ({ ...prev, [target.id]: false }));
+          setStripStatuses((prev) => ({
+            ...prev,
+            [target.id]: {
+              isStreaming: true,
+              framesSent: prev[target.id]?.framesSent ?? 0,
+              isPoweredOn: true,
+            },
+          }));
+        }
+      } finally {
+        setPowerBusyByStrip((prev) => {
+          const next = { ...prev };
+          delete next[stripId];
+          return next;
+        });
+      }
+    },
+    [sendPowerForStrip, sendRazerModeForStrip]
+  );
+
+  const sendPowerAllStrips = useCallback(
+    async (on: boolean) => {
+      const targets = stripsRef.current.filter((s) => isValidPrivateLanIp(s.device.ip));
+      if (targets.length === 0) {
+        setLastError('Configure a valid LAN IP on at least one light strip first.');
+        return;
+      }
+      await Promise.all(targets.map((s) => sendPowerForStripId(s.id, on)));
+    },
+    [sendPowerForStripId]
+  );
+
   const sendPower = useCallback(
     async (on: boolean) => {
       const current =
         stripsRef.current.find((s) => s.id === selectedStripIdRef.current) ||
         stripsRef.current[0];
       if (!current) return;
-      setPowerBusy(on ? 'on' : 'off');
-      try {
-        const isClientBridgeMode = isCloudHostedRef.current || bridgeConnectedRef.current;
-        if (!on && isClientBridgeMode) {
-          setStripStatuses((prev) => ({
-            ...prev,
-            [current.id]: {
-              isStreaming: false,
-              framesSent: prev[current.id]?.framesSent ?? 0,
-              isPoweredOn: false,
-            },
-          }));
-          await sendRazerModeForStrip(current, false);
-          await new Promise((resolve) => window.setTimeout(resolve, 100));
-        }
-        const ok = await sendPowerForStrip(current, on);
-        if (ok && on && isClientBridgeMode) {
-          await new Promise((resolve) => window.setTimeout(resolve, 850));
-          await sendRazerModeForStrip(current, true);
-          await new Promise((resolve) => window.setTimeout(resolve, 200));
-          setStripDraftModes((prev) => ({ ...prev, [current.id]: false }));
-          setStripStatuses((prev) => ({
-            ...prev,
-            [current.id]: {
-              isStreaming: true,
-              framesSent: prev[current.id]?.framesSent ?? 0,
-              isPoweredOn: true,
-            },
-          }));
-        }
-      } finally {
-        setPowerBusy(null);
-      }
+      await sendPowerForStripId(current.id, on);
     },
-    [sendPowerForStrip, sendRazerModeForStrip]
+    [sendPowerForStripId]
   );
 
   const testDeviceStatus = useCallback(async () => {
@@ -3023,13 +3102,23 @@ export default function App() {
   const isLightWorkspace = activeTab === 'studio' || activeTab === 'presets';
   const isSettingsWorkspace =
     activeTab === 'lan' || activeTab === 'logs' || activeTab === 'protocol';
+  const selectedPowerBusy = powerBusyByStrip[selectedStrip.id] || null;
 
   const openSettingsSubTab = (sub: SettingsSubTab) => {
     setLastSettingsSubTab(sub);
     setActiveTab(sub);
   };
 
+  const handleEditStripFromHome = useCallback(
+    (stripId: string) => {
+      handleSelectStrip(stripId);
+      setActiveTab('studio');
+    },
+    [handleSelectStrip]
+  );
+
   const primaryTabs = [
+    { id: 'home', label: 'Home', Icon: Home },
     { id: 'studio', label: 'Live Edit', Icon: SlidersHorizontal },
     { id: 'presets', label: 'Presets', Icon: LayoutGrid },
     { id: 'schedule', label: 'Schedule', Icon: CalendarClock },
@@ -3049,7 +3138,7 @@ export default function App() {
           {/* Zone 1: Brand Wordmark */}
           <button
             type="button"
-            onClick={() => setActiveTab('studio')}
+            onClick={() => setActiveTab('home')}
             className="font-display text-base font-bold tracking-tight text-[#F8FAFC] whitespace-nowrap shrink-0 cursor-pointer"
           >
             Eave Studio
@@ -3093,7 +3182,7 @@ export default function App() {
               aria-label="Settings"
               aria-current={isSettingsWorkspace ? 'page' : undefined}
               title="Settings — Manage Light Strips, Logs, Protocol"
-              className={`inline-flex items-center justify-center w-8 h-8 rounded-md border transition-colors shrink-0 cursor-pointer ${
+              className={`inline-flex items-center justify-center min-w-[40px] min-h-[40px] md:min-w-0 md:min-h-0 md:w-8 md:h-8 rounded-md border transition-colors shrink-0 cursor-pointer ${
                 isSettingsWorkspace
                   ? 'bg-amber-500/15 border-amber-500/50 text-amber-400'
                   : 'bg-[#151A25] hover:bg-[#1B2231] border-[#252D3D] text-[#94A3B8] hover:text-[#F8FAFC]'
@@ -3104,10 +3193,10 @@ export default function App() {
           </div>
         </div>
 
-        {/* Mobile Primary Navigation Bar (always visible, full-width tap targets) */}
+        {/* Mobile Primary Navigation Bar (44px+ tap targets) */}
         <nav
           aria-label="Primary mobile workspace navigation"
-          className="md:hidden grid grid-cols-3 border-t border-[#1A1F2B] bg-[#0B0E14]"
+          className="md:hidden grid grid-cols-4 border-t border-[#1A1F2B] bg-[#0B0E14]"
         >
           {primaryTabs.map(({ id, label, Icon }) => {
             const active = activeTab === id;
@@ -3116,23 +3205,24 @@ export default function App() {
                 key={id}
                 type="button"
                 onClick={() => setActiveTab(id)}
-                className={`relative py-2.5 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors cursor-pointer ${
+                className={`relative min-h-[44px] py-2 inline-flex items-center justify-center gap-1.5 text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
                   active ? 'text-[#F8FAFC]' : 'text-[#94A3B8] hover:text-[#E2E8F0]'
                 }`}
               >
                 <Icon
-                  className={`w-3.5 h-3.5 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
+                  className={`w-3.5 h-3.5 shrink-0 ${active ? 'text-amber-400' : 'text-[#64748B]'}`}
                 />
                 <span>{label}</span>
                 {active && (
-                  <span className="absolute bottom-0 left-3 right-3 h-0.5 bg-amber-500 rounded-full" />
+                  <span className="absolute bottom-0 left-2.5 right-2.5 h-0.5 bg-amber-500 rounded-full" />
                 )}
               </button>
             );
           })}
         </nav>
 
-        {/* Persistent Selected-Light Control Bar (Always Available on ALL Tabs) */}
+        {/* Persistent Selected-Light Control Bar (Shown on Live Edit, Presets, Schedule & Settings; omitted on Home since each card has direct controls) */}
+        {activeTab !== 'home' && (
         <div className="bg-[#0D1017] border-t border-[#1A1F2B]">
           <div className="max-w-[1440px] mx-auto px-4 sm:px-6 min-h-12 py-1.5 flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
             {/* Core Selected-Light Controls: Light Selector, Quick On/Off, Stream, Master Brightness */}
@@ -3169,7 +3259,7 @@ export default function App() {
               {/* Single Quick Power Toggle Button (synced to real Govee hardware state) */}
               <button
                 type="button"
-                disabled={powerBusy !== null}
+                disabled={selectedPowerBusy !== null}
                 aria-pressed={isPoweredOn === true}
                 onClick={() => {
                   void sendPower(isPoweredOn !== true);
@@ -3193,9 +3283,9 @@ export default function App() {
                   }`}
                 />
                 <span>
-                  {powerBusy === 'on'
+                  {selectedPowerBusy === 'on'
                     ? 'Turning On…'
-                    : powerBusy === 'off'
+                    : selectedPowerBusy === 'off'
                       ? 'Turning Off…'
                       : isPoweredOn === true
                         ? 'On'
@@ -3420,10 +3510,36 @@ export default function App() {
             )}
           </div>
         </div>
+        )}
       </header>
 
       {/* Main Content Container */}
       <main className="flex-1 max-w-[1440px] w-full mx-auto px-4 sm:px-6 py-5 flex flex-col gap-5">
+        {activeTab === 'home' && (
+          <HomeDashboard
+            strips={strips}
+            stripStatuses={stripStatuses}
+            powerBusyByStrip={powerBusyByStrip}
+            colorsMapRef={colorsMapRef}
+            allPresets={allPresets}
+            solarBrightnessConfig={schedule.solarBrightness}
+            solarBrightnessValue={solarBrightnessState.brightness}
+            solarPhaseLabel={solarBrightnessState.phaseLabel}
+            onToggleStripPower={(stripId, on) => {
+              void sendPowerForStripId(stripId, on);
+            }}
+            onPowerAllStrips={(on) => {
+              void sendPowerAllStrips(on);
+            }}
+            onSetStripBrightness={setStripMasterBrightness}
+            onEditStrip={handleEditStripFromHome}
+            onOpenSchedule={() => setActiveTab('schedule')}
+            onManageStrips={() => openSettingsSubTab('lan')}
+            lastError={lastError}
+            onClearError={() => setLastError(null)}
+          />
+        )}
+
         {/* Dominant Focal Anchor: Selected Strip Real-Time Preview (scoped to Lights workspace) */}
         {isLightWorkspace && (
           <RooflinePreview
