@@ -243,7 +243,7 @@ export interface ScheduleConfig {
   solarBrightness?: SolarBrightnessConfig;
 }
 
-export type ActivityLogSource = 'user' | 'schedule' | 'combo' | 'system';
+export type ActivityLogSource = 'user' | 'schedule' | 'combo' | 'system' | 'matter';
 
 export type ActivityLogCategory =
   | 'power'
@@ -262,5 +262,40 @@ export interface ActivityLogEntry {
   action: string;
   details: string;
 }
+
+export interface MatterExposedPreset {
+  presetId: string;
+  stripId: string;
+}
+
+export interface MatterConfig {
+  enabled: boolean;
+  port: number;
+  exposedPresets: MatterExposedPreset[];
+}
+
+export interface MatterFabricInfo {
+  index: number;
+  label: string;
+  vendorId: number;
+}
+
+export interface MatterBridgeStatus {
+  enabled: boolean;
+  running: boolean;
+  supported: boolean;
+  port: number;
+  isCommissioned: boolean;
+  fabricCount: number;
+  fabrics: MatterFabricInfo[];
+  qrPairingCode: string | null;
+  manualPairingCode: string | null;
+  qrDataUrl: string | null;
+  pairingWindowOpen: boolean;
+  exposedStripCount: number;
+  exposedPresetCount: number;
+  error: string | null;
+}
+
 
 

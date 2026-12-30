@@ -13,6 +13,7 @@ import {
   SkipForward,
   Trash2,
   Upload,
+  Waypoints,
   X,
 } from 'lucide-react';
 import { EFFECT_DEFINITIONS } from '../engine/effectsEngine';
@@ -25,6 +26,8 @@ interface PresetsPanelProps {
   comboLastSwitchAt: number;
   isPlaying: boolean;
   overriddenBuiltinIds?: Set<string>;
+  exposedMatterPresetIds?: Set<string>;
+  onToggleMatterPreset?: (presetId: string) => void;
   onApplyPreset: (preset: ScenePreset) => void;
   onSelectComboStep: (stepIndex: number) => void;
   onSkipComboNext: () => void;
@@ -73,6 +76,8 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
   comboLastSwitchAt,
   isPlaying,
   overriddenBuiltinIds,
+  exposedMatterPresetIds,
+  onToggleMatterPreset,
   onApplyPreset,
   onSelectComboStep,
   onSkipComboNext,
@@ -536,6 +541,31 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                     </div>
 
                     <div className="flex items-center gap-2 shrink-0">
+                      {onToggleMatterPreset && (
+                        <button
+                          type="button"
+                          onClick={() => onToggleMatterPreset(preset.id)}
+                          className={`inline-flex items-center gap-1 px-2 py-2 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                            exposedMatterPresetIds?.has(preset.id)
+                              ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                              : 'text-[#64748B] hover:text-[#CBD5E1] hover:bg-[#1B2231] border-transparent'
+                          }`}
+                          title={
+                            exposedMatterPresetIds?.has(preset.id)
+                              ? 'Exposed to Matter / Google Home (click to remove)'
+                              : 'Expose this preset to Matter / Google Home'
+                          }
+                          aria-label={
+                            exposedMatterPresetIds?.has(preset.id)
+                              ? `Remove ${preset.name} from Matter`
+                              : `Expose ${preset.name} to Matter`
+                          }
+                        >
+                          <Waypoints className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Matter</span>
+                        </button>
+                      )}
+
                       {isActive && resolvedSteps.length >= 2 && (
                         <button
                           type="button"
@@ -631,6 +661,31 @@ export const PresetsPanel: React.FC<PresetsPanelProps> = ({
                   </div>
 
                   <div className="flex items-center gap-2 shrink-0">
+                    {onToggleMatterPreset && (
+                      <button
+                        type="button"
+                        onClick={() => onToggleMatterPreset(preset.id)}
+                        className={`inline-flex items-center gap-1 px-2 py-2 text-xs font-medium rounded-md border transition-colors cursor-pointer ${
+                          exposedMatterPresetIds?.has(preset.id)
+                            ? 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40'
+                            : 'text-[#64748B] hover:text-[#CBD5E1] hover:bg-[#1B2231] border-transparent'
+                        }`}
+                        title={
+                          exposedMatterPresetIds?.has(preset.id)
+                            ? 'Exposed to Matter / Google Home (click to remove)'
+                            : 'Expose this preset to Matter / Google Home'
+                        }
+                        aria-label={
+                          exposedMatterPresetIds?.has(preset.id)
+                            ? `Remove ${preset.name} from Matter`
+                            : `Expose ${preset.name} to Matter`
+                        }
+                      >
+                        <Waypoints className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Matter</span>
+                      </button>
+                    )}
+
                     {isOverriddenBuiltin && onResetBuiltinPreset && (
                       <button
                         type="button"

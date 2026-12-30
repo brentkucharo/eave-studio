@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { normalizeLayerColors, sanitizeHexColor } from './src/engine/colorHsv.ts';
-import { LightingEngine } from './src/engine/effectsEngine.ts';
+import { createLayer, LightingEngine } from './src/engine/effectsEngine.ts';
 import {
   buildBrightnessCommand,
   buildPowerCommand,
@@ -36,6 +36,7 @@ import {
   resolveRuleStartTimeForDate,
   type SolarBrightnessState,
 } from './src/engine/solarCalc.ts';
+import { MatterBridgeController } from './src/server/matterBridge.ts';
 import type {
   ActivityLogCategory,
   ActivityLogEntry,
@@ -45,6 +46,8 @@ import type {
   DiscoveredDevice,
   EffectLayer,
   LightStrip,
+  MatterConfig,
+  MatterExposedPreset,
   PreviewMode,
   PreviewSkyMode,
   RGB,
@@ -83,6 +86,7 @@ const DEFAULT_STRIP_ID = 'strip-main';
 
 interface PersistedServerState {
   schedule: ScheduleConfig | null;
+  matter: MatterConfig;
   strips: LightStrip[];
   selectedStripId: string;
   // Legacy single-strip mirrors (kept synced to selected strip for backward compatibility)
@@ -97,8 +101,60 @@ interface PersistedServerState {
   updatedAt: number;
 }
 
+const DEFAULT_MATTER_CONFIG: MatterConfig = {
+  enabled: false,
+  port: 5540,
+  exposedPresets: [],
+};
+
+function sanitizeMatterConfig(raw: unknown, fallback: MatterConfig = DEFAULT_MATTER_CONFIG): MatterConfig {
+  if (!raw || typeof raw !== 'object') {
+    return {
+      enabled: Boolean(fallback.enabled),
+      port: fallback.port || 5540,
+      exposedPresets: Array.isArray(fallback.exposedPresets)
+        ? fallback.exposedPresets.map((e) => ({ ...e }))
+        : [],
+    };
+  }
+  const obj = raw as Record<string, unknown>;
+  const enabled = typeof obj.enabled === 'boolean' ? obj.enabled : fallback.enabled;
+  const rawPort = Number(obj.port);
+  const port =
+    Number.isFinite(rawPort) && rawPort >= 1024 && rawPort <= 65535
+      ? Math.round(rawPort)
+      : fallback.port || 5540;
+
+  let exposedPresets: MatterExposedPreset[] = [];
+  if (Array.isArray(obj.exposedPresets)) {
+    const seen = new Set<string>();
+    for (const item of obj.exposedPresets) {
+      if (!item || typeof item !== 'object') continue;
+      const entry = item as Record<string, unknown>;
+      const presetId = typeof entry.presetId === 'string' ? entry.presetId.trim().slice(0, 64) : '';
+      const stripId = typeof entry.stripId === 'string' ? entry.stripId.trim().slice(0, 64) : '';
+      if (!presetId || !stripId) continue;
+      const key = `${stripId}::${presetId}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      exposedPresets.push({ presetId, stripId });
+      if (exposedPresets.length >= 64) break;
+    }
+  } else {
+    exposedPresets = fallback.exposedPresets.map((e) => ({ ...e }));
+  }
+
+  return { enabled, port, exposedPresets };
+}
+
 const MAX_ACTIVITY_LOGS = 500;
-const VALID_LOG_SOURCES = new Set<ActivityLogSource>(['user', 'schedule', 'combo', 'system']);
+const VALID_LOG_SOURCES = new Set<ActivityLogSource>([
+  'user',
+  'schedule',
+  'combo',
+  'system',
+  'matter',
+]);
 const VALID_LOG_CATEGORIES = new Set<ActivityLogCategory>([
   'power',
   'stream',
@@ -308,6 +364,7 @@ const initialDefaultStrip = createDefaultStrip();
 
 let serverState: PersistedServerState = {
   schedule: null,
+  matter: { ...DEFAULT_MATTER_CONFIG, exposedPresets: [] },
   strips: [initialDefaultStrip],
   selectedStripId: initialDefaultStrip.id,
   device: initialDefaultStrip.device,
@@ -404,6 +461,7 @@ function loadPersistedState(): void {
 
       serverState = {
         schedule: parsed.schedule ?? null,
+        matter: sanitizeMatterConfig(parsed.matter, DEFAULT_MATTER_CONFIG),
         strips: loadedStrips,
         selectedStripId,
         device: loadedStrips[0].device,
@@ -1017,11 +1075,233 @@ async function startStripSceneStream(
   }
 
   attachStripInterval(strip.id);
+  notifyMatterStripState(strip.id);
 
   console.log(
     `[Server Stream][${strip.name}] Streaming "${ruleName}"${rt.fadeIn ? ' (fade-in active)' : ''} -> ${strip.device.ip}:4003 (${rt.fps} FPS, ${strip.device.ledCount} LEDs)`
   );
   return true;
+}
+
+// ============================================================================
+// Built-In Local Matter Bridge (Google Home / Apple Home / Home Assistant)
+// ============================================================================
+let matterStateVersion = 0;
+
+function getStripEffectivePowerState(stripId: string): boolean {
+  const rt = stripRuntimes.get(stripId);
+  if (rt?.timer) return true;
+  if (typeof rt?.isPoweredOn === 'boolean') return rt.isPoweredOn;
+  const strip = serverState.strips.find((s) => s.id === stripId);
+  return Boolean(strip?.isStreaming);
+}
+
+function getStripSolidHexHint(strip: LightStrip): string | null {
+  if (strip.layers.length === 1 && strip.layers[0].type === 'solid') {
+    return strip.layers[0].params.colorA || null;
+  }
+  return null;
+}
+
+const matterBridge = new MatterBridgeController(DATA_DIR, !isCloudHosted, {
+  getStrips: () => serverState.strips,
+  getPresets: () => getAllServerPresets(),
+  getStripPowerState: (stripId) => getStripEffectivePowerState(stripId),
+
+  onSetPower: async (stripId, on) => {
+    const strip = serverState.strips.find((s) => s.id === stripId);
+    if (!strip) return;
+    const rt = getOrCreateRuntime(strip.id);
+
+    if (on) {
+      if (rt.hardwareFadeTimer) {
+        clearInterval(rt.hardwareFadeTimer);
+        rt.hardwareFadeTimer = null;
+      }
+      const started = await startStripSceneStream(
+        strip.id,
+        resolvePresetName(strip.activePresetId),
+        false
+      );
+      if (!started && isValidPrivateLanIp(strip.device.ip)) {
+        rt.isPoweredOn = true;
+        rt.lastPowerCommandAt = Date.now();
+        await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+      }
+    } else {
+      const wasStreaming = Boolean(rt.timer);
+      stopStripStream(strip.id, false, true);
+      if (wasStreaming && isValidPrivateLanIp(strip.device.ip)) {
+        await sendUdpPayload(strip.device.ip, wrapRazerCommand(buildRazerEnablePacket(false)).json).catch(() => {});
+        await sleep(100);
+      }
+      rt.isPoweredOn = false;
+      rt.lastPowerCommandAt = Date.now();
+      if (isValidPrivateLanIp(strip.device.ip)) {
+        await sendUdpPayload(strip.device.ip, buildPowerCommand(false)).catch(() => {});
+      }
+    }
+
+    matterStateVersion++;
+    recordActivityLog(
+      'matter',
+      'power',
+      on ? 'Matter Turned Light On' : 'Matter Turned Light Off',
+      `[${strip.name}] Power ${on ? 'ON' : 'OFF'} via Matter controller`
+    );
+    notifyMatterStripState(strip.id);
+  },
+
+  onSetBrightness: async (stripId, brightnessPercent) => {
+    const strip = serverState.strips.find((s) => s.id === stripId);
+    if (!strip) return;
+    const clamped = Math.max(5, Math.min(100, Math.round(brightnessPercent)));
+    const rt = getOrCreateRuntime(strip.id);
+    rt.fadeIn = null;
+    strip.masterBrightness = clamped;
+    serverState.updatedAt = Date.now();
+    matterStateVersion++;
+    savePersistedState();
+
+    if (!rt.timer && rt.isPoweredOn && isValidPrivateLanIp(strip.device.ip)) {
+      await sendUdpPayload(strip.device.ip, buildBrightnessCommand(clamped)).catch(() => {});
+    }
+
+    recordActivityLog(
+      'matter',
+      'scene',
+      'Matter Set Brightness',
+      `[${strip.name}] Brightness set to ${clamped}% via Matter`,
+      { coalesceMs: 2500 }
+    );
+  },
+
+  onSetSolidColor: async (stripId, hexColor) => {
+    const strip = serverState.strips.find((s) => s.id === stripId);
+    if (!strip) return;
+    const hex = sanitizeHexColor(hexColor);
+    const rt = getOrCreateRuntime(strip.id);
+
+    const solidLayer = createLayer('solid', 'Matter Color');
+    solidLayer.params.colorA = hex;
+    solidLayer.params.colorB = hex;
+    solidLayer.params.colorC = hex;
+
+    strip.layers = [normalizeLayerColors(solidLayer)];
+    strip.activePresetId = null;
+    strip.comboStepIndex = 0;
+    rt.comboPresetId = null;
+    rt.comboStepIndex = 0;
+    rt.fadeIn = null;
+    serverState.updatedAt = Date.now();
+    matterStateVersion++;
+    savePersistedState();
+
+    if (!rt.timer) {
+      await startStripSceneStream(strip.id, `Matter Color (${hex})`, true);
+    } else {
+      rt.engine.reset();
+    }
+
+    recordActivityLog(
+      'matter',
+      'scene',
+      'Matter Set Solid Color',
+      `[${strip.name}] Solid color ${hex} (${strip.masterBrightness}%) via Matter`,
+      { coalesceMs: 2000 }
+    );
+    notifyMatterStripState(strip.id);
+  },
+
+  onTriggerPreset: async (stripId, presetId, on) => {
+    const strip = serverState.strips.find((s) => s.id === stripId);
+    if (!strip) return;
+    const rt = getOrCreateRuntime(strip.id);
+    const preset = getAllServerPresets().find((p) => p.id === presetId);
+
+    if (!on) {
+      if (strip.activePresetId === presetId && getStripEffectivePowerState(strip.id)) {
+        const wasStreaming = Boolean(rt.timer);
+        stopStripStream(strip.id, false, true);
+        if (wasStreaming && isValidPrivateLanIp(strip.device.ip)) {
+          await sendUdpPayload(strip.device.ip, wrapRazerCommand(buildRazerEnablePacket(false)).json).catch(() => {});
+          await sleep(100);
+        }
+        rt.isPoweredOn = false;
+        rt.lastPowerCommandAt = Date.now();
+        if (isValidPrivateLanIp(strip.device.ip)) {
+          await sendUdpPayload(strip.device.ip, buildPowerCommand(false)).catch(() => {});
+        }
+        matterStateVersion++;
+        recordActivityLog(
+          'matter',
+          'power',
+          'Matter Preset Switch Off',
+          `[${strip.name}] Turned OFF "${preset?.name || presetId}" via Matter`
+        );
+      }
+      notifyMatterStripState(strip.id);
+      return;
+    }
+
+    if (!preset) return;
+
+    strip.activePresetId = preset.id;
+    rt.fadeIn = null;
+    if (isComboPreset(preset)) {
+      rt.comboPresetId = null;
+      rt.comboStepIndex = 0;
+      strip.comboStepIndex = 0;
+      const resolved = resolveServerComboPresets(preset);
+      if (resolved.length > 0) {
+        strip.layers = resolved[0].layers.map((l) => normalizeLayerColors(l));
+        strip.masterBrightness = resolved[0].masterBrightness;
+      } else if (preset.layers.length > 0) {
+        strip.layers = preset.layers.map((l) => normalizeLayerColors(l));
+        strip.masterBrightness = preset.masterBrightness;
+      }
+    } else {
+      strip.layers = preset.layers.map((l) => normalizeLayerColors(l));
+      strip.masterBrightness = preset.masterBrightness;
+    }
+
+    serverState.updatedAt = Date.now();
+    matterStateVersion++;
+    savePersistedState();
+
+    if (!rt.timer) {
+      await startStripSceneStream(strip.id, preset.name, true);
+    } else {
+      rt.engine.reset();
+      syncStripComboStep(strip, rt, Date.now(), true);
+    }
+
+    recordActivityLog(
+      'matter',
+      'preset',
+      'Matter Activated Preset',
+      `[${strip.name}] Loaded "${preset.name}" (${strip.masterBrightness}%) via Matter`
+    );
+    notifyMatterStripState(strip.id);
+  },
+
+  onLog: (category, action, details) => {
+    recordActivityLog('matter', category, action, details);
+  },
+});
+
+function notifyMatterStripState(stripId: string): void {
+  if (!matterBridge.isRunning()) return;
+  const strip = serverState.strips.find((s) => s.id === stripId);
+  if (!strip) return;
+  matterBridge
+    .syncStripState(strip.id, {
+      isPoweredOn: getStripEffectivePowerState(strip.id),
+      brightness: strip.masterBrightness,
+      activePresetId: strip.activePresetId,
+      solidHex: getStripSolidHexHint(strip),
+    })
+    .catch(() => {});
 }
 
 // Log server startup & auto-resume all strips that were streaming when stopped
@@ -1053,6 +1333,14 @@ if (!isCloudHosted) {
         startStripSceneStream(strip.id, 'Resumed Server Stream', true).catch(() => {});
       }
     }, 800);
+  }
+
+  if (serverState.matter.enabled) {
+    setTimeout(() => {
+      matterBridge.applyConfig(serverState.matter).catch((err) => {
+        console.error('[Matter Bridge] Startup error:', err);
+      });
+    }, 1000);
   }
 }
 
@@ -1097,6 +1385,7 @@ async function executeScheduledRuleHeadless(
       rt.isPoweredOn = false;
       rt.lastPowerCommandAt = Date.now();
       await sendUdpPayload(strip.device.ip, buildPowerCommand(false)).catch(() => {});
+      notifyMatterStripState(strip.id);
     }
     console.log(`[Scheduler] Executed "${rule.name}" -> Turned OFF ${targetNames}`);
     recordActivityLog(
@@ -1317,7 +1606,11 @@ if (!isCloudHosted) {
               if (s.device.ip !== rinfo.address) continue;
               const rt = getOrCreateRuntime(s.id);
               if (now - rt.lastPowerCommandAt > 2500) {
-                rt.isPoweredOn = onOff === 1;
+                const nextPower = onOff === 1;
+                if (rt.isPoweredOn !== nextPower) {
+                  rt.isPoweredOn = nextPower;
+                  notifyMatterStripState(s.id);
+                }
               }
             }
           }
@@ -1649,6 +1942,13 @@ app.post('/api/schedule/sync', (req, res) => {
         }
       }
       serverState.strips = nextStrips;
+      // Prune Matter exposed presets pointing to deleted strips
+      serverState.matter.exposedPresets = serverState.matter.exposedPresets.filter((entry) =>
+        nextIdSet.has(entry.stripId)
+      );
+      if (matterBridge.isRunning()) {
+        matterBridge.reconcileTopology(serverState.matter).catch(() => {});
+      }
     }
   }
 
@@ -1803,6 +2103,7 @@ app.post('/api/schedule/sync', (req, res) => {
   }
 
   savePersistedState();
+  notifyMatterStripState(targetStrip.id);
   const anyStreaming = isAnyStripStreaming();
   res.json({
     ok: true,
@@ -1883,6 +2184,9 @@ app.post('/api/presets', (req, res) => {
     { persist: false }
   );
   savePersistedState();
+  if (matterBridge.isRunning()) {
+    matterBridge.reconcileTopology(serverState.matter).catch(() => {});
+  }
   res.json({
     ok: true,
     customPresets: serverState.customPresets,
@@ -1894,6 +2198,11 @@ app.delete('/api/presets/:id', (req, res) => {
   const existing = serverState.customPresets.find((p) => p.id === targetId);
   const builtin = getBuiltinPresetById(targetId);
   serverState.customPresets = serverState.customPresets.filter((p) => p.id !== targetId);
+  if (!builtin) {
+    serverState.matter.exposedPresets = serverState.matter.exposedPresets.filter(
+      (entry) => entry.presetId !== targetId
+    );
+  }
   serverState.updatedAt = Date.now();
   if (builtin) {
     recordActivityLog(
@@ -1913,10 +2222,126 @@ app.delete('/api/presets/:id', (req, res) => {
     );
   }
   savePersistedState();
+  if (matterBridge.isRunning()) {
+    matterBridge.reconcileTopology(serverState.matter).catch(() => {});
+  }
   res.json({
     ok: true,
     customPresets: serverState.customPresets,
   });
+});
+
+// ============================================================================
+// Built-In Matter Bridge API Routes
+// ============================================================================
+app.get('/api/matter/status', async (_req, res) => {
+  try {
+    const status = await matterBridge.getStatus();
+    res.json({
+      ok: true,
+      config: serverState.matter,
+      status,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to inspect Matter bridge status',
+    });
+  }
+});
+
+app.post('/api/matter/config', async (req, res) => {
+  try {
+    const prevEnabled = serverState.matter.enabled;
+    const prevExposedCount = serverState.matter.exposedPresets.length;
+
+    const nextConfig = sanitizeMatterConfig(
+      {
+        enabled: typeof req.body?.enabled === 'boolean' ? req.body.enabled : serverState.matter.enabled,
+        port: req.body?.port !== undefined ? req.body.port : serverState.matter.port,
+        exposedPresets:
+          req.body?.exposedPresets !== undefined
+            ? req.body.exposedPresets
+            : serverState.matter.exposedPresets,
+      },
+      serverState.matter
+    );
+
+    // Filter exposed presets to existing strip IDs & preset IDs
+    const validStripIds = new Set(serverState.strips.map((s) => s.id));
+    const validPresetIds = new Set(getAllServerPresets().map((p) => p.id));
+    nextConfig.exposedPresets = nextConfig.exposedPresets.filter(
+      (entry) => validStripIds.has(entry.stripId) && validPresetIds.has(entry.presetId)
+    );
+
+    serverState.matter = nextConfig;
+    serverState.updatedAt = Date.now();
+    savePersistedState();
+
+    const status = await matterBridge.applyConfig(serverState.matter);
+
+    if (prevEnabled !== nextConfig.enabled) {
+      recordActivityLog(
+        'user',
+        'system',
+        nextConfig.enabled ? 'Enabled Matter Bridge' : 'Disabled Matter Bridge',
+        nextConfig.enabled
+          ? `Started Matter bridge on port ${nextConfig.port} (${status.exposedStripCount} strips, ${status.exposedPresetCount} presets)`
+          : 'Stopped local Matter bridge'
+      );
+    } else if (prevExposedCount !== nextConfig.exposedPresets.length) {
+      recordActivityLog(
+        'user',
+        'system',
+        'Updated Matter Presets',
+        `Exposing ${nextConfig.exposedPresets.length} ${nextConfig.exposedPresets.length === 1 ? 'preset' : 'presets'} to Matter`
+      );
+    }
+
+    res.json({
+      ok: true,
+      config: serverState.matter,
+      status,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Failed to update Matter configuration',
+    });
+  }
+});
+
+app.post('/api/matter/pairing-window', async (req, res) => {
+  try {
+    const durationSec = Number(req.body?.durationSec) || 300;
+    const status = await matterBridge.openPairingWindow(durationSec);
+    res.json({
+      ok: true,
+      config: serverState.matter,
+      status,
+    });
+  } catch (err) {
+    res.status(400).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not open Matter pairing window',
+    });
+  }
+});
+
+app.post('/api/matter/reset', async (_req, res) => {
+  try {
+    const status = await matterBridge.factoryReset();
+    res.json({
+      ok: true,
+      config: serverState.matter,
+      status,
+    });
+  } catch (err) {
+    res.status(500).json({
+      ok: false,
+      error: err instanceof Error ? err.message : 'Could not reset Matter pairing state',
+    });
+  }
 });
 
 // ============================================================================
@@ -1937,6 +2362,7 @@ app.get('/api/govee/health', (_req, res) => {
     framesSent: selectedRt?.framesSent ?? 0,
     totalFramesSent: getTotalFramesSent(),
     headlessActiveRuleName: selectedRt?.activeRuleName ?? null,
+    matterStateVersion,
     stripStatuses: buildStripStatuses(),
   });
 });
@@ -2392,6 +2818,7 @@ app.post('/api/govee/power', async (req, res) => {
         );
         if (started) startedStream = true;
       }
+      notifyMatterStripState(s.id);
     }
     recordActivityLog(
       'user',
@@ -2575,6 +3002,29 @@ async function startServer() {
   server.on('error', (err) => {
     console.error('[Eave Studio] HTTP server error:', err);
     process.exit(1);
+  });
+  let shuttingDown = false;
+  const handleShutdown = async (signal: string) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[Eave Studio] Received ${signal}, shutting down cleanly...`);
+    try {
+      stopAllStripStreams(false, false);
+      await matterBridge.stop();
+    } catch {
+      // ignore
+    }
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 2500);
+  };
+
+  process.once('SIGINT', () => {
+    void handleShutdown('SIGINT');
+  });
+  process.once('SIGTERM', () => {
+    void handleShutdown('SIGTERM');
   });
 }
 

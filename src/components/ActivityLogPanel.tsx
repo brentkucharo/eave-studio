@@ -12,6 +12,7 @@ type LogFilter = 'all' | ActivityLogSource | 'error';
 const FILTER_OPTIONS: Array<{ id: LogFilter; label: string }> = [
   { id: 'all', label: 'All' },
   { id: 'user', label: 'User' },
+  { id: 'matter', label: 'Matter' },
   { id: 'schedule', label: 'Schedule' },
   { id: 'combo', label: 'Combo' },
   { id: 'system', label: 'System' },
@@ -20,6 +21,7 @@ const FILTER_OPTIONS: Array<{ id: LogFilter; label: string }> = [
 
 const SOURCE_LABELS: Record<ActivityLogSource, string> = {
   user: 'User',
+  matter: 'Matter',
   schedule: 'Schedule',
   combo: 'Combo',
   system: 'System',
@@ -28,6 +30,8 @@ const SOURCE_LABELS: Record<ActivityLogSource, string> = {
 function getSourceColorClass(entry: ActivityLogEntry): string {
   if (entry.category === 'error') return 'text-rose-400';
   switch (entry.source) {
+    case 'matter':
+      return 'text-teal-400';
     case 'schedule':
       return 'text-amber-400';
     case 'combo':

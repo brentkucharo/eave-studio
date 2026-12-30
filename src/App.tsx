@@ -19,6 +19,7 @@ import {
   SlidersHorizontal,
   Sun,
   Terminal,
+  Waypoints,
   Wifi,
   Zap,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ import { HomeDashboard } from './components/HomeDashboard';
 import { LanBridgePanel } from './components/LanBridgePanel';
 import { LayerInspector } from './components/LayerInspector';
 import { LayerStackPanel } from './components/LayerStackPanel';
+import { MatterSettingsPanel } from './components/MatterSettingsPanel';
 import { OfflineIndicator } from './components/OfflineIndicator';
 import { PresetsPanel } from './components/PresetsPanel';
 import { ProtocolInspectorPanel } from './components/ProtocolInspectorPanel';
@@ -73,6 +75,8 @@ import type {
   EffectParams,
   EffectType,
   LightStrip,
+  MatterBridgeStatus,
+  MatterConfig,
   PacketSnapshot,
   PreviewMode,
   PreviewSkyMode,
@@ -84,8 +88,8 @@ import type {
   StripRuntimeStatus,
 } from './types/lighting';
 
-type ActiveTab = 'home' | 'studio' | 'presets' | 'schedule' | 'lan' | 'logs' | 'protocol';
-type SettingsSubTab = 'lan' | 'logs' | 'protocol';
+type ActiveTab = 'home' | 'studio' | 'presets' | 'schedule' | 'lan' | 'matter' | 'logs' | 'protocol';
+type SettingsSubTab = 'lan' | 'matter' | 'logs' | 'protocol';
 
 const STORAGE_DEVICE_KEY = 'eave-studio:device-config:v1';
 const STORAGE_STRIPS_KEY = 'eave-studio:light-strips:v2';
@@ -479,6 +483,14 @@ export default function App() {
   const [customPresets, setCustomPresets] = useState<ScenePreset[]>(loadCustomPresets);
   const [colorPalette, setColorPalette] = useState<ColorSwatch[]>(loadSavedPalette);
   const [schedule, setSchedule] = useState<ScheduleConfig>(loadSavedSchedule);
+  const [matterConfig, setMatterConfig] = useState<MatterConfig>({
+    enabled: false,
+    port: 5540,
+    exposedPresets: [],
+  });
+  const matterConfigRef = useRef<MatterConfig>(matterConfig);
+  matterConfigRef.current = matterConfig;
+  const lastMatterVersionRef = useRef<number | null>(null);
   const [solarClockMs, setSolarClockMs] = useState<number>(() => Date.now());
   const [serverSyncedAt, setServerSyncedAt] = useState<number | null>(null);
   const [headlessStreaming, setHeadlessStreaming] = useState(false);
@@ -1109,6 +1121,18 @@ export default function App() {
               });
             }
 
+            if (data.state.matter && typeof data.state.matter === 'object') {
+              setMatterConfig({
+                enabled: Boolean(data.state.matter.enabled),
+                port:
+                  typeof data.state.matter.port === 'number'
+                    ? data.state.matter.port
+                    : 5540,
+                exposedPresets: Array.isArray(data.state.matter.exposedPresets)
+                  ? data.state.matter.exposedPresets
+                  : [],
+              });
+            }
             if (Array.isArray(data.state.colorPalette)) {
               setColorPalette(
                 data.state.colorPalette.map((sw: ColorSwatch) => ({
@@ -1140,6 +1164,52 @@ export default function App() {
             setHeadlessStreaming(Boolean(data.headlessStreaming));
             if (data.stripStatuses) {
               applyServerStripStatuses(data.stripStatuses);
+            }
+            if (typeof data.matterStateVersion === 'number') {
+              if (
+                lastMatterVersionRef.current !== null &&
+                data.matterStateVersion !== lastMatterVersionRef.current
+              ) {
+                // External Matter controller updated power/brightness/color/preset; sync non-draft strips
+                fetch('/api/schedule/state')
+                  .then((r) => r.json())
+                  .then((stateData) => {
+                    if (!stateData?.ok || !Array.isArray(stateData?.state?.strips)) return;
+                    const serverById = new Map<string, LightStrip>(
+                      stateData.state.strips.map((s: LightStrip) => [s.id, s])
+                    );
+                    skipNextLiveSyncRef.current = true;
+                    setStrips((prev) =>
+                      prev.map((localStrip) => {
+                        if (stripDraftModesRef.current[localStrip.id]) return localStrip;
+                        const srv = serverById.get(localStrip.id);
+                        if (!srv) return localStrip;
+                        const hydratedLayers =
+                          Array.isArray(srv.layers) && srv.layers.length > 0
+                            ? cloneLayers(srv.layers)
+                            : localStrip.layers;
+                        return {
+                          ...localStrip,
+                          layers: hydratedLayers,
+                          masterBrightness:
+                            typeof srv.masterBrightness === 'number'
+                              ? srv.masterBrightness
+                              : localStrip.masterBrightness,
+                          activePresetId:
+                            typeof srv.activePresetId === 'string' || srv.activePresetId === null
+                              ? srv.activePresetId
+                              : localStrip.activePresetId,
+                          comboStepIndex:
+                            typeof srv.comboStepIndex === 'number'
+                              ? srv.comboStepIndex
+                              : localStrip.comboStepIndex,
+                        };
+                      })
+                    );
+                  })
+                  .catch(() => {});
+              }
+              lastMatterVersionRef.current = data.matterStateVersion;
             }
           }
         })
@@ -3099,9 +3169,59 @@ export default function App() {
   const activeSceneName =
     allPresets.find((p) => p.id === activePresetId)?.name || 'Custom Layered Scene';
 
+  const handleUpdateMatterConfig = useCallback(
+    async (patch: Partial<MatterConfig>): Promise<MatterBridgeStatus | null> => {
+      const next: MatterConfig = {
+        ...matterConfigRef.current,
+        ...patch,
+      };
+      setMatterConfig(next);
+      const res = await fetch('/api/matter/config', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(next),
+      });
+      const data = await res.json();
+      if (!res.ok || !data?.ok) {
+        throw new Error(data?.error || 'Could not update Matter bridge settings.');
+      }
+      if (data.config) {
+        setMatterConfig(data.config);
+      }
+      return (data.status as MatterBridgeStatus) || null;
+    },
+    []
+  );
+
+  const handleToggleMatterPresetForSelectedStrip = useCallback(
+    (presetId: string) => {
+      const stripId = selectedStripIdRef.current;
+      const current = matterConfigRef.current.exposedPresets;
+      const exists = current.some((e) => e.stripId === stripId && e.presetId === presetId);
+      const nextExposed = exists
+        ? current.filter((e) => !(e.stripId === stripId && e.presetId === presetId))
+        : [...current, { stripId, presetId }];
+      void handleUpdateMatterConfig({ exposedPresets: nextExposed }).catch(() => {});
+    },
+    [handleUpdateMatterConfig]
+  );
+
+  const exposedMatterPresetIdsForSelectedStrip = useMemo(() => {
+    const set = new Set<string>();
+    for (const entry of matterConfig.exposedPresets) {
+      if (entry.stripId === selectedStrip.id) {
+        set.add(entry.presetId);
+      }
+    }
+    return set;
+  }, [matterConfig.exposedPresets, selectedStrip.id]);
+
   const isLightWorkspace = activeTab === 'studio' || activeTab === 'presets';
   const isSettingsWorkspace =
-    activeTab === 'lan' || activeTab === 'logs' || activeTab === 'protocol';
+    activeTab === 'lan' ||
+    activeTab === 'matter' ||
+    activeTab === 'logs' ||
+    activeTab === 'protocol';
   const selectedPowerBusy = powerBusyByStrip[selectedStrip.id] || null;
 
   const openSettingsSubTab = (sub: SettingsSubTab) => {
@@ -3126,6 +3246,7 @@ export default function App() {
 
   const settingsTabs = [
     { id: 'lan', label: 'Manage Light Strips', Icon: Wifi },
+    { id: 'matter', label: 'Matter / Google Home', Icon: Waypoints },
     { id: 'logs', label: 'Logs', Icon: ScrollText },
     { id: 'protocol', label: 'Protocol', Icon: Terminal },
   ] as const;
@@ -3650,6 +3771,8 @@ export default function App() {
             comboLastSwitchAt={comboLastSwitchAt}
             isPlaying={isPlaying}
             overriddenBuiltinIds={overriddenBuiltinIds}
+            exposedMatterPresetIds={exposedMatterPresetIdsForSelectedStrip}
+            onToggleMatterPreset={handleToggleMatterPresetForSelectedStrip}
             onApplyPreset={handleApplyPreset}
             onSelectComboStep={handleSelectComboStep}
             onSkipComboNext={handleSkipComboNext}
@@ -3761,6 +3884,17 @@ export default function App() {
                 bridgeError={bridgeError}
                 isCheckingBridge={isCheckingBridge}
                 onCheckLocalBridge={() => checkLocalBridge(false)}
+              />
+            )}
+
+            {activeTab === 'matter' && (
+              <MatterSettingsPanel
+                strips={strips}
+                selectedStripId={selectedStrip.id}
+                presets={allPresets}
+                matterConfig={matterConfig}
+                isCloudHosted={isCloudHosted}
+                onUpdateMatterConfig={handleUpdateMatterConfig}
               />
             )}
 
