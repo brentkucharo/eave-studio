@@ -2603,6 +2603,42 @@ export default function App() {
     [applyPresetToStrip]
   );
 
+  const handleSelectStripPresetFromHome = useCallback(
+    (stripId: string, preset: ScenePreset) => {
+      applyPresetToStrip(stripId, preset);
+
+      // Immediately sync non-selected (or draft) strips to backend so Home preset selection takes effect live
+      if (stripId !== selectedStripIdRef.current || Boolean(stripDraftModesRef.current[stripId])) {
+        const resolved = isComboPreset(preset) ? resolveComboPresets(preset, allPresets) : [];
+        const firstStep = resolved[0];
+        const nextLayers = cloneLayers(firstStep ? firstStep.layers : preset.layers);
+        const nextBrightness = firstStep ? firstStep.masterBrightness : preset.masterBrightness;
+
+        fetch('/api/schedule/sync', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            stripId,
+            layers: nextLayers,
+            masterBrightness: nextBrightness,
+            activePresetId: preset.id,
+            comboStepIndex: 0,
+            resetEngine: true,
+          }),
+        })
+          .then((r) => r.json())
+          .then((data) => {
+            if (data?.ok) {
+              setServerSyncedAt(data.updatedAt || Date.now());
+              setHeadlessStreaming(Boolean(data.headlessStreaming));
+            }
+          })
+          .catch(() => {});
+      }
+    },
+    [applyPresetToStrip, allPresets]
+  );
+
   const handleSelectComboStep = useCallback(
     (stepIndex: number) => {
       if (activeComboSteps.length === 0) return;
@@ -3719,6 +3755,7 @@ export default function App() {
               void sendPowerAllStrips(on);
             }}
             onSetStripBrightness={setStripMasterBrightness}
+            onSelectStripPreset={handleSelectStripPresetFromHome}
             onEditStrip={handleEditStripFromHome}
             onOpenSchedule={() => setActiveTab('schedule')}
             onManageStrips={() => openSettingsSubTab('lan')}

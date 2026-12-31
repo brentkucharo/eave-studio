@@ -1,11 +1,13 @@
-import React, { useEffect, useRef } from 'react';
+import React, { useEffect, useMemo, useRef } from 'react';
 import {
   AlertCircle,
+  ChevronDown,
   ChevronRight,
   Lock,
   Plus,
   Power,
   SlidersHorizontal,
+  Sparkles,
   Sun,
   X,
 } from 'lucide-react';
@@ -37,6 +39,7 @@ interface HomeDashboardProps {
   onToggleStripPower: (stripId: string, on: boolean) => void;
   onPowerAllStrips: (on: boolean) => void;
   onSetStripBrightness: (stripId: string, brightness: number) => void;
+  onSelectStripPreset: (stripId: string, preset: ScenePreset) => void;
   onEditStrip: (stripId: string) => void;
   onOpenSchedule: () => void;
   onManageStrips: () => void;
@@ -377,6 +380,7 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   onToggleStripPower,
   onPowerAllStrips,
   onSetStripBrightness,
+  onSelectStripPreset,
   onEditStrip,
   onOpenSchedule,
   onManageStrips,
@@ -386,6 +390,24 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
   const canvasMapRef = useRef<Map<string, HTMLCanvasElement>>(new Map());
   const stripsMetaRef = useRef(strips);
   const statusesRef = useRef(stripStatuses);
+
+  const groupedPresets = useMemo(() => {
+    const order: ScenePreset['category'][] = [
+      'Combo',
+      'Custom',
+      'Signature',
+      'Architectural',
+      'Seasonal',
+    ];
+    const groups = new Map<string, ScenePreset[]>();
+    for (const cat of order) groups.set(cat, []);
+    for (const preset of allPresets) {
+      const bucket = groups.get(preset.category) || [];
+      bucket.push(preset);
+      groups.set(preset.category, bucket);
+    }
+    return Array.from(groups.entries()).filter(([, items]) => items.length > 0);
+  }, [allPresets]);
 
   useEffect(() => {
     stripsMetaRef.current = strips;
@@ -714,18 +736,59 @@ export const HomeDashboard: React.FC<HomeDashboardProps> = ({
                   </div>
                 </div>
 
-                {/* Live Edit Action Button (>= 44px touch target) */}
-                <button
-                  type="button"
-                  onClick={() => onEditStrip(strip.id)}
-                  className="min-h-[46px] w-full px-4 py-2.5 inline-flex items-center justify-between text-sm font-medium rounded-xl bg-[#161C29] hover:bg-[#1E2638] active:scale-[0.99] text-[#F1F5F9] border border-[#242E42] hover:border-[#32405B] transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500 focus-visible:outline-offset-2"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <SlidersHorizontal className="w-4 h-4 text-amber-400" />
-                    <span>Live Edit</span>
-                  </span>
-                  <ChevronRight className="w-4 h-4 text-[#64748B]" />
-                </button>
+                {/* Minimal Preset Selector + Live Edit Row */}
+                <div className="flex flex-col gap-2.5">
+                  <div className="relative">
+                    <Sparkles
+                      aria-hidden="true"
+                      className="w-4 h-4 text-amber-400/90 pointer-events-none absolute left-3.5 top-1/2 -translate-y-1/2"
+                    />
+                    <select
+                      id={`home-preset-${strip.id}`}
+                      aria-label={`Select preset for ${strip.name}`}
+                      value={activePreset ? activePreset.id : '__custom__'}
+                      onChange={(e) => {
+                        const chosen = allPresets.find((p) => p.id === e.target.value);
+                        if (chosen) {
+                          onSelectStripPreset(strip.id, chosen);
+                        }
+                      }}
+                      className="min-h-[44px] w-full appearance-none pl-10 pr-9 py-2 text-sm font-medium rounded-xl bg-[#0D1119] hover:bg-[#131825] text-[#F1F5F9] border border-[#222B3E] hover:border-[#303D57] focus:outline-none focus-visible:outline-2 focus-visible:outline-amber-500 focus-visible:outline-offset-2 transition-colors cursor-pointer truncate"
+                    >
+                      {!activePreset && (
+                        <option value="__custom__" disabled>
+                          Custom Scene
+                        </option>
+                      )}
+                      {groupedPresets.map(([category, items]) => (
+                        <optgroup key={category} label={category}>
+                          {items.map((preset) => (
+                            <option key={preset.id} value={preset.id}>
+                              {preset.name}
+                            </option>
+                          ))}
+                        </optgroup>
+                      ))}
+                    </select>
+                    <ChevronDown
+                      aria-hidden="true"
+                      className="w-4 h-4 text-[#64748B] pointer-events-none absolute right-3 top-1/2 -translate-y-1/2"
+                    />
+                  </div>
+
+                  {/* Live Edit Action Button (>= 44px touch target) */}
+                  <button
+                    type="button"
+                    onClick={() => onEditStrip(strip.id)}
+                    className="min-h-[46px] w-full px-4 py-2.5 inline-flex items-center justify-between text-sm font-medium rounded-xl bg-[#161C29] hover:bg-[#1E2638] active:scale-[0.99] text-[#F1F5F9] border border-[#242E42] hover:border-[#32405B] transition-all cursor-pointer focus-visible:outline-2 focus-visible:outline-amber-500 focus-visible:outline-offset-2"
+                  >
+                    <span className="inline-flex items-center gap-2">
+                      <SlidersHorizontal className="w-4 h-4 text-amber-400" />
+                      <span>Live Edit</span>
+                    </span>
+                    <ChevronRight className="w-4 h-4 text-[#64748B]" />
+                  </button>
+                </div>
               </div>
             </article>
           );
