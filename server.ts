@@ -598,6 +598,8 @@ interface StripRuntime {
   framesSent: number;
   isPoweredOn: boolean | null;
   lastPowerCommandAt: number;
+  lastHardwareBrightness: number | null;
+  lastHardwareBrightnessSentAt: number;
   streamOpSeq: number;
   activeRuleName: string | null;
   comboPresetId: string | null;
@@ -625,6 +627,8 @@ function getOrCreateRuntime(stripId: string): StripRuntime {
       framesSent: 0,
       isPoweredOn: null,
       lastPowerCommandAt: 0,
+      lastHardwareBrightness: null,
+      lastHardwareBrightnessSentAt: 0,
       streamOpSeq: 0,
       activeRuleName: null,
       comboPresetId: null,
@@ -636,6 +640,50 @@ function getOrCreateRuntime(stripId: string): StripRuntime {
     stripRuntimes.set(stripId, rt);
   }
   return rt;
+}
+
+// Split effective brightness (0..100) into Govee hardware brightness (1..100)
+// and Razer RGB frame brightness (0..100) so we update the device's stored
+// brightness without double-dimming and preserve full 8-bit RGB resolution.
+function getHardwareAndFrameBrightness(effectiveBrightness: number): {
+  hwLevel: number;
+  frameBrightness: number;
+} {
+  const clamped = Math.max(0, Math.min(100, effectiveBrightness));
+  if (clamped < 1) {
+    return {
+      hwLevel: 1,
+      frameBrightness: Math.max(0, Math.min(100, clamped * 100)),
+    };
+  }
+  return {
+    hwLevel: Math.max(1, Math.min(100, Math.round(clamped))),
+    frameBrightness: 100,
+  };
+}
+
+async function syncStripHardwareBrightness(
+  strip: LightStrip,
+  rt: StripRuntime,
+  level: number,
+  options?: { force?: boolean; minIntervalMs?: number }
+): Promise<boolean> {
+  if (isCloudHosted || !isValidPrivateLanIp(strip.device.ip)) return false;
+  const clamped = Math.max(1, Math.min(100, Math.round(level)));
+  const now = Date.now();
+  const minIntervalMs = options?.minIntervalMs ?? 150;
+  if (!options?.force) {
+    if (rt.lastHardwareBrightness === clamped) return false;
+    if (now - rt.lastHardwareBrightnessSentAt < minIntervalMs) return false;
+  }
+  rt.lastHardwareBrightness = clamped;
+  rt.lastHardwareBrightnessSentAt = now;
+  try {
+    await sendUdpPayload(strip.device.ip, buildBrightnessCommand(clamped));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 function isAnyStripStreaming(): boolean {
@@ -931,11 +979,15 @@ function attachStripInterval(stripId: string): void {
     lastTs = now;
 
     const effectiveBrightness = getEffectiveStripBrightness(currentStrip, rt, now, true);
+    const { hwLevel, frameBrightness } = getHardwareAndFrameBrightness(effectiveBrightness);
+    if (rt.lastHardwareBrightness !== hwLevel && now - rt.lastHardwareBrightnessSentAt >= 150) {
+      void syncStripHardwareBrightness(currentStrip, rt, hwLevel, { minIntervalMs: 150 });
+    }
     const frame = rt.engine.step(
       dt,
       currentDev.ledCount,
       currentLayers,
-      effectiveBrightness
+      frameBrightness
     );
     const resampled = resampleLedArray(
       frame,
@@ -963,7 +1015,7 @@ async function startHardwareBrightnessFadeIn(
   stopStripStream(strip.id, true, true);
   rt.isPoweredOn = true;
   rt.lastPowerCommandAt = Date.now();
-  await sendUdpPayload(strip.device.ip, buildBrightnessCommand(1)).catch(() => {});
+  await syncStripHardwareBrightness(strip, rt, 1, { force: true });
   await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
 
   let lastSentLevel = 1;
@@ -984,7 +1036,7 @@ async function startHardwareBrightnessFadeIn(
         rt.hardwareFadeTimer = null;
       }
       if (lastSentLevel !== 100) {
-        sendUdpPayload(currentStrip.device.ip, buildBrightnessCommand(100)).catch(() => {});
+        void syncStripHardwareBrightness(currentStrip, rt, 100, { force: true });
       }
       recordActivityLog(
         'schedule',
@@ -1001,7 +1053,7 @@ async function startHardwareBrightnessFadeIn(
     );
     if (level !== lastSentLevel) {
       lastSentLevel = level;
-      sendUdpPayload(currentStrip.device.ip, buildBrightnessCommand(level)).catch(() => {});
+      void syncStripHardwareBrightness(currentStrip, rt, level, { force: true });
     }
   }, 5000);
 }
@@ -1044,7 +1096,7 @@ async function startStripSceneStream(
     await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
   }
 
-  // 2. Give Govee Wi-Fi controller time to finish power-on wake-up before accepting Razer mode
+  // 2. Give Govee Wi-Fi controller time to finish power-on wake-up before accepting brightness & Razer mode
   const wakeDelayMs =
     typeof options?.wakeDelayMs === 'number'
       ? Math.max(0, options.wakeDelayMs)
@@ -1056,7 +1108,15 @@ async function startStripSceneStream(
     if (rt.streamOpSeq !== opSeq) return false;
   }
 
-  // 3. Enable Razer DreamView mode and let firmware settle before the first RGB frame
+  // 3. Push stored hardware brightness before entering Razer mode so lights left dimmed in the Govee app recover immediately
+  const initialEffectiveBrightness = getEffectiveStripBrightness(strip, rt, Date.now(), false);
+  const { hwLevel: initialHwLevel, frameBrightness: initialFrameBrightness } =
+    getHardwareAndFrameBrightness(initialEffectiveBrightness);
+  await syncStripHardwareBrightness(strip, rt, initialHwLevel, { force: true });
+  await sleep(60);
+  if (rt.streamOpSeq !== opSeq) return false;
+
+  // 4. Enable Razer DreamView mode and let firmware settle before the first RGB frame
   const enablePkt = buildRazerEnablePacket(true);
   await sendUdpPayload(strip.device.ip, wrapRazerCommand(enablePkt).json).catch(() => {});
   await sleep(200);
@@ -1064,8 +1124,12 @@ async function startStripSceneStream(
 
   // Immediately push an initial 0% black frame when fading in so lights don't flash before the first interval tick
   if (rt.fadeIn) {
-    const initialBrightness = getEffectiveStripBrightness(strip, rt, Date.now(), false);
-    const firstFrame = rt.engine.step(0.016, strip.device.ledCount, strip.layers, initialBrightness);
+    const firstFrame = rt.engine.step(
+      0.016,
+      strip.device.ledCount,
+      strip.layers,
+      initialFrameBrightness
+    );
     const resampled = resampleLedArray(
       firstFrame,
       strip.device.razerOutputCount,
@@ -1128,6 +1192,11 @@ const matterBridge = new MatterBridgeController(DATA_DIR, !isCloudHosted, {
         rt.isPoweredOn = true;
         rt.lastPowerCommandAt = Date.now();
         await sendUdpPayload(strip.device.ip, buildPowerCommand(true)).catch(() => {});
+        await sleep(250);
+        const { hwLevel } = getHardwareAndFrameBrightness(
+          getEffectiveStripBrightness(strip, rt, Date.now(), false)
+        );
+        await syncStripHardwareBrightness(strip, rt, hwLevel, { force: true });
       }
     } else {
       const wasStreaming = Boolean(rt.timer);
@@ -1164,8 +1233,14 @@ const matterBridge = new MatterBridgeController(DATA_DIR, !isCloudHosted, {
     matterStateVersion++;
     savePersistedState();
 
-    if (!rt.timer && rt.isPoweredOn && isValidPrivateLanIp(strip.device.ip)) {
-      await sendUdpPayload(strip.device.ip, buildBrightnessCommand(clamped)).catch(() => {});
+    if (rt.timer !== null || rt.isPoweredOn === true) {
+      const { hwLevel } = getHardwareAndFrameBrightness(
+        getEffectiveStripBrightness(strip, rt, Date.now(), false)
+      );
+      await syncStripHardwareBrightness(strip, rt, hwLevel, {
+        force: !rt.timer,
+        minIntervalMs: 100,
+      });
     }
 
     recordActivityLog(
@@ -1619,18 +1694,24 @@ if (!isCloudHosted) {
         const parsed = JSON.parse(msg.toString('utf8'));
         if (parsed?.msg?.cmd === 'devStatus' && parsed?.msg?.data) {
           const onOff = parsed.msg.data.onOff;
-          if (typeof onOff === 'number') {
-            const now = Date.now();
-            for (const s of serverState.strips) {
-              if (s.device.ip !== rinfo.address) continue;
-              const rt = getOrCreateRuntime(s.id);
-              if (now - rt.lastPowerCommandAt > 2500) {
-                const nextPower = onOff === 1;
-                if (rt.isPoweredOn !== nextPower) {
-                  rt.isPoweredOn = nextPower;
-                  notifyMatterStripState(s.id);
-                }
+          const reportedBrightness = parsed.msg.data.brightness;
+          const now = Date.now();
+          for (const s of serverState.strips) {
+            if (s.device.ip !== rinfo.address) continue;
+            const rt = getOrCreateRuntime(s.id);
+            if (typeof onOff === 'number' && now - rt.lastPowerCommandAt > 2500) {
+              const nextPower = onOff === 1;
+              if (rt.isPoweredOn !== nextPower) {
+                rt.isPoweredOn = nextPower;
+                notifyMatterStripState(s.id);
               }
+            }
+            if (
+              typeof reportedBrightness === 'number' &&
+              Number.isFinite(reportedBrightness) &&
+              now - rt.lastHardwareBrightnessSentAt > 3000
+            ) {
+              rt.lastHardwareBrightness = Math.max(1, Math.min(100, Math.round(reportedBrightness)));
             }
           }
           pendingIps.delete(rinfo.address);
@@ -2055,6 +2136,22 @@ app.post('/api/schedule/sync', (req, res) => {
 
   if (req.body?.resetEngine === true) {
     targetRt.engine.reset();
+  }
+
+  // Push updated brightness directly to Govee hardware register whenever the strip is active/on
+  const brightnessUpdated =
+    typeof req.body?.masterBrightness === 'number' && Number.isFinite(req.body.masterBrightness);
+  if (
+    !isCloudHosted &&
+    (brightnessUpdated || targetStrip.activePresetId !== prevActivePresetId || req.body?.reason === 'go_live') &&
+    (targetRt.timer !== null || targetRt.isPoweredOn === true)
+  ) {
+    const effectiveNow = getEffectiveStripBrightness(targetStrip, targetRt, Date.now(), false);
+    const { hwLevel } = getHardwareAndFrameBrightness(effectiveNow);
+    void syncStripHardwareBrightness(targetStrip, targetRt, hwLevel, {
+      force: brightnessUpdated && !targetRt.timer,
+      minIntervalMs: targetRt.timer ? 120 : 0,
+    });
   }
 
   // Record meaningful activity logs without spamming on every slider pixel
@@ -2726,13 +2823,23 @@ app.post('/api/govee/dev-status', async (req, res) => {
       const parsed = JSON.parse(msg.toString('utf8'));
       if (parsed?.msg?.cmd === 'devStatus' && parsed?.msg?.data) {
         const onOff = parsed.msg.data.onOff;
-        if (typeof onOff === 'number') {
-          const matching =
-            typeof req.body?.stripId === 'string'
-              ? serverState.strips.filter((s) => s.id === req.body.stripId)
-              : serverState.strips.filter((s) => s.device.ip === ip);
-          for (const s of matching) {
-            getOrCreateRuntime(s.id).isPoweredOn = onOff === 1;
+        const reportedBrightness = parsed.msg.data.brightness;
+        const matching =
+          typeof req.body?.stripId === 'string'
+            ? serverState.strips.filter((s) => s.id === req.body.stripId)
+            : serverState.strips.filter((s) => s.device.ip === ip);
+        const now = Date.now();
+        for (const s of matching) {
+          const rt = getOrCreateRuntime(s.id);
+          if (typeof onOff === 'number') {
+            rt.isPoweredOn = onOff === 1;
+          }
+          if (
+            typeof reportedBrightness === 'number' &&
+            Number.isFinite(reportedBrightness) &&
+            now - rt.lastHardwareBrightnessSentAt > 3000
+          ) {
+            rt.lastHardwareBrightness = Math.max(1, Math.min(100, Math.round(reportedBrightness)));
           }
         }
         done({
@@ -2899,7 +3006,7 @@ app.post('/api/govee/power', async (req, res) => {
       rt.isPoweredOn = on;
       rt.lastPowerCommandAt = now;
       if (on && !isCloudHosted && s.layers.length > 0 && !rt.timer) {
-        // Power ON packet was just sent; wait for Govee controller wake-up before enabling Razer mode
+        // Power ON packet was just sent; wait for Govee controller wake-up before syncing brightness & enabling Razer mode
         const started = await startStripSceneStream(
           s.id,
           resolvePresetName(s.activePresetId),
@@ -2908,6 +3015,12 @@ app.post('/api/govee/power', async (req, res) => {
           { skipPowerCommand: true, wakeDelayMs: 850 }
         );
         if (started) startedStream = true;
+      } else if (on && !isCloudHosted && !rt.timer) {
+        await sleep(250);
+        const { hwLevel } = getHardwareAndFrameBrightness(
+          getEffectiveStripBrightness(s, rt, Date.now(), false)
+        );
+        await syncStripHardwareBrightness(s, rt, hwLevel, { force: true });
       }
       notifyMatterStripState(s.id);
     }
@@ -2953,6 +3066,14 @@ app.post('/api/govee/brightness', async (req, res) => {
   const json = buildBrightnessCommand(level);
   try {
     const bytesSent = await sendUdpPayload(ip, json);
+    const now = Date.now();
+    for (const s of serverState.strips) {
+      if (s.device.ip === ip) {
+        const rt = getOrCreateRuntime(s.id);
+        rt.lastHardwareBrightness = level;
+        rt.lastHardwareBrightnessSentAt = now;
+      }
+    }
     recordActivityLog(
       'user',
       'scene',

@@ -615,6 +615,9 @@ export default function App() {
   // Per-strip engine & live color buffer refs (60fps zero-re-render path)
   const enginesMapRef = useRef<Map<string, LightingEngine>>(new Map());
   const colorsMapRef = useRef<Map<string, RGB[]>>(new Map());
+  const fullColorsMapRef = useRef<Map<string, RGB[]>>(new Map());
+  const effectiveBrightnessMapRef = useRef<Map<string, number>>(new Map());
+  const bridgeHwBrightnessRef = useRef<Map<string, { level: number; sentAt: number }>>(new Map());
   const inFlightByStripRef = useRef<Map<string, boolean>>(new Map());
   const colorsRef = useRef<RGB[]>(
     Array.from({ length: DEFAULT_DEVICE.ledCount }, () => ({ r: 0, g: 0, b: 0 }))
@@ -1397,7 +1400,7 @@ export default function App() {
       return;
     }
     if (!serverHydrated || isDraftMode) return;
-    const debounceMs = isStreaming && !isCloudHosted && !bridgeConnected ? 150 : 350;
+    const debounceMs = (isStreaming || isPoweredOn === true) && !isCloudHosted && !bridgeConnected ? 150 : 350;
     const stripId = selectedStrip.id;
     const timer = window.setTimeout(() => {
       fetch('/api/schedule/sync', {
@@ -1430,6 +1433,7 @@ export default function App() {
     activePresetId,
     comboStepIndex,
     isStreaming,
+    isPoweredOn,
     isCloudHosted,
     bridgeConnected,
     recallNonce,
@@ -1477,7 +1481,23 @@ export default function App() {
             const stripSolarOn = isStripAffectedBySolarBrightness(strip.id, solarCfg);
             br = stripSolarOn ? solarVal : strip.masterBrightness;
           }
-          const frame = eng.step(dt, strip.device.ledCount, strip.layers, br);
+          effectiveBrightnessMapRef.current.set(strip.id, br);
+          let frame: RGB[];
+          if (useBrowserBridge) {
+            const fullFrame = eng.step(dt, strip.device.ledCount, strip.layers, 100);
+            fullColorsMapRef.current.set(strip.id, fullFrame);
+            const scale = Math.max(0, Math.min(1, br / 100));
+            frame =
+              scale >= 0.999
+                ? fullFrame
+                : fullFrame.map((c) => ({
+                    r: Math.round(c.r * scale),
+                    g: Math.round(c.g * scale),
+                    b: Math.round(c.b * scale),
+                  }));
+          } else {
+            frame = eng.step(dt, strip.device.ledCount, strip.layers, br);
+          }
           colorsMapRef.current.set(strip.id, frame);
           if (isSelected) {
             colorsRef.current = frame;
@@ -1822,14 +1842,35 @@ export default function App() {
           return;
         }
 
-        const buf = colorsMapRef.current.get(stripId);
+        const effBr = effectiveBrightnessMapRef.current.get(stripId) ?? strip.masterBrightness;
+        const hwLevel = effBr < 1 ? 1 : Math.max(1, Math.min(100, Math.round(effBr)));
+        const frameScale = effBr < 1 ? Math.max(0, Math.min(1, effBr)) : 1;
+
+        const buf = fullColorsMapRef.current.get(stripId) ?? colorsMapRef.current.get(stripId);
         if (!buf || buf.length === 0) return;
 
         const resampled = resampleLedArray(buf, dev.razerOutputCount, dev.reverseOrder);
-        const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
+        const compactRgb =
+          frameScale >= 0.999
+            ? resampled.map((c) => [c.r, c.g, c.b])
+            : resampled.map((c) => [
+                Math.round(c.r * frameScale),
+                Math.round(c.g * frameScale),
+                Math.round(c.b * frameScale),
+              ]);
 
         inFlightByStripRef.current.set(stripId, true);
         try {
+          const nowMs = Date.now();
+          const lastHw = bridgeHwBrightnessRef.current.get(stripId);
+          if (!lastHw || (lastHw.level !== hwLevel && nowMs - lastHw.sentAt >= 150)) {
+            bridgeHwBrightnessRef.current.set(stripId, { level: hwLevel, sentAt: nowMs });
+            fetch(getApiEndpoint('brightness'), {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ ip: dev.ip, level: hwLevel }),
+            }).catch(() => {});
+          }
           const res = await fetch(getApiEndpoint('frame'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
@@ -2512,12 +2553,30 @@ export default function App() {
         return;
       }
 
+      const effBr = effectiveBrightnessMapRef.current.get(current.id) ?? current.masterBrightness;
+      const hwLevel = effBr < 1 ? 1 : Math.max(1, Math.min(100, Math.round(effBr)));
+      const frameScale = effBr < 1 ? Math.max(0, Math.min(1, effBr)) : 1;
+      const sourceFrame = fullColorsMapRef.current.get(current.id) ?? colorsRef.current;
       const resampled = resampleLedArray(
-        colorsRef.current,
+        sourceFrame,
         dev.razerOutputCount,
         dev.reverseOrder
       );
-      const compactRgb = resampled.map((c) => [c.r, c.g, c.b]);
+      const compactRgb =
+        frameScale >= 0.999
+          ? resampled.map((c) => [c.r, c.g, c.b])
+          : resampled.map((c) => [
+              Math.round(c.r * frameScale),
+              Math.round(c.g * frameScale),
+              Math.round(c.b * frameScale),
+            ]);
+
+      bridgeHwBrightnessRef.current.set(current.id, { level: hwLevel, sentAt: Date.now() });
+      await fetch(getApiEndpoint('brightness'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: dev.ip, level: hwLevel }),
+      }).catch(() => {});
 
       await fetch(getApiEndpoint('razer-mode'), {
         method: 'POST',
